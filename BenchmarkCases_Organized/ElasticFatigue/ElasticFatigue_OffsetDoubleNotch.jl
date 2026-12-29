@@ -131,23 +131,6 @@ end
     α <= threshold ? 1.0 : (2threshold / (α + threshold))^2
 end
 
-# Gridap writes the returned states into the leading arguments of update_state!.
-# All state fields must refer to the very same quadrature points.
-function fatigue_state(dΩ)
-    points = get_cell_points(dΩ)
-    (;points, previous=CellState(0.0,points), increment=CellState(0.0,points),
-      accumulated=CellState(0.0,points), factor=CellState(1.0,points))
-end
-
-function commit_cycle!(history, jump, threshold)
-    jump > 0 || throw(ArgumentError("Cycle jump must be positive"))
-    function commit(accumulated,increment,factor)
-        total = accumulated + jump * increment
-        return true, total, 0.0, fatigue_factor(total,threshold)
-    end
-    update_state!(commit,history.accumulated,history.increment,history.factor)
-end
-
 # Map scalar P1 DOF ids to physical points through the cell-local numbering.
 # The four fatigue problems impose no Dirichlet data on the phase field.
 function crack_graph(Ω, V)
@@ -419,7 +402,6 @@ function run_all()
         left = notch_node(graph,A_LEFT,y_left)
         right = notch_node(graph,W-A_RIGHT,y_right)
         history = fatigue_state(dΩ)
-        Hplus = CellState(0.0,history.points)
         result = RunResult(case_label=case_label, y_left=y_left, y_right=y_right)
         run_t0 = time()
         next_vtk_idx = 1
@@ -433,7 +415,7 @@ function run_all()
         snapshot = step_vtu() do base, u, s
             α = project_cell(history.accumulated)
             f = project_cell(history.factor)
-            Hfield = project_cell(Hplus)
+            Hfield = project_cell(history.H)
             writevtk(Ω,base,
                      cellfields=["d"=>1.0-s,"u"=>u,"H"=>Hfield,"sigmaeq"=>sigmaeq ∘ symmetric_gradient(u),
                                  "alpha_bar"=>α,"alpha"=>α,"falpha"=>f],nsubcells=4)
@@ -443,18 +425,14 @@ function run_all()
         gap0 = ligament_gap(A_LEFT,W-A_RIGHT)
         peak = elastic_fatigue_displacement(sh,U_peak,V_u,dΩ)
         uh_last = scaled_displacement(peak,V_u,last(levels))
+        fresh_peak = true
         for cycle in 1:MAX_CYCLES
-            observe_elastic!(Hplus,history,sh,uh_last;preload=true)
-            for u_val in levels
-                uh = scaled_displacement(peak,V_u,u_val)
-                observe_elastic!(Hplus,history,sh,uh)
+            fresh_peak && update_elastic_peak!(history,sh,peak)
+            sh, fresh_peak, alpha_max = finish_elastic_cycle!(history,sh,R_RATIO,fresh_peak,project,solve_at1)
+            if fresh_peak
+                peak = elastic_fatigue_displacement(sh,U_peak,V_u,dΩ)
+                uh_last = scaled_displacement(peak,V_u,last(levels))
             end
-            commit_cycle!(history,1,αT)
-            factor = project(history.factor)
-            driving = project(Hplus)
-            sh = solve_at1(sh,driving,factor)
-            peak = elastic_fatigue_displacement(sh,U_peak,V_u,dΩ)
-            uh_last = scaled_displacement(peak,V_u,last(levels))
             damage = 1 .- get_free_dof_values(sh)
             # Overlapping x projections alone do not establish crack coalescence.
             left_tip,seen = connected_front(graph,damage,left,D_CRACK)
@@ -463,7 +441,6 @@ function run_all()
             a_left = left_extension(left_tip[1])
             a_right = right_extension(right_tip[1])
             dmax_now = maximum(damage)
-            alpha_max = maximum(maximum,evaluate(history.accumulated,history.points))
             f_min = fatigue_factor(alpha_max,αT)
             if seen[right] && isnothing(result.cycle_coalescence)
                 result.cycle_coalescence = cycle

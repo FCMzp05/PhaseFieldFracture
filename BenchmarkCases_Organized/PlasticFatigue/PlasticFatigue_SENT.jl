@@ -113,31 +113,7 @@ end
     α <= threshold ? 1.0 : (2threshold / (α + threshold))^2
 end
 
-# Gridap writes the returned states into the leading arguments of update_state!.
-# All state fields must refer to the very same quadrature points.
-function fatigue_state(dΩ)
-    points = get_cell_points(dΩ)
-    (;points, previous=CellState(0.0,points), increment=CellState(0.0,points),
-      accumulated=CellState(0.0,points), factor=CellState(1.0,points))
-end
-
-# Eqs. (28)–(31). Preload sets the reference without adding to the cycle range.
-function observe_fatigue!(history, instant; preload=false)
-    function observe(previous,increment,current)
-        change = preload ? 0.0 : max(current-previous,0.0)
-        return true, current, increment + change
-    end
-    update_state!(observe,history.previous,history.increment,instant)
-end
-
-function commit_cycle!(history, jump, threshold)
-    jump > 0 || throw(ArgumentError("Cycle jump must be positive"))
-    function commit(accumulated,increment,factor)
-        total = accumulated + jump * increment
-        return true, total, 0.0, fatigue_factor(total,threshold)
-    end
-    update_state!(commit,history.accumulated,history.increment,history.factor)
-end
+include(joinpath(@__DIR__, "..", "_plastic_fatigue.jl"))
 
 # Map scalar P1 DOF ids to physical points through the cell-local numbering.
 # The four fatigue problems impose no Dirichlet data on the phase field.
@@ -632,17 +608,20 @@ function plot_cell_scalar_png(cell_coords, cell_values::Vector{Float64};
     closeall()
 end
 
-function solve_displacement(system, plastic_states, u_val, uh_prev, u_prev)
+function sent_trial(V, displacement)
+    TrialFESpace(V, [VectorValue(0.0,0.0), VectorValue(0.0,displacement)])
+end
+
+function solve_displacement(system, unit_lift, plastic_states, u_val, uh_prev, u_prev)
     restore_states!(system.work, plastic_states)
     Δu = u_val - u_prev
     n_substeps = max(1, ceil(Int, abs(Δu) / (u_max / 10)))
     uh = uh_prev
     for substep in 1:n_substeps
         applied = u_prev + Δu * substep / n_substeps
-        U_u = TrialFESpace(system.V, [x -> VectorValue(0.0,0.0), x -> VectorValue(0.0,applied)])
-        load = displacement_rhs(system, U_u)
-        uh = picard_substep!(return_mapping!, system, U_u, load, uh, 1e-4,
-                             "Plastic equilibrium failed at displacement $applied")
+        U_u = sent_trial(system.V, applied)
+        uh = picard_substep!(return_mapping!, system, U_u, unit_lift, uh, 1e-4,
+                             "Plastic equilibrium failed at displacement $applied"; scale=applied)
     end
     restore_states!(plastic_states, system.work)
     return uh
@@ -723,7 +702,7 @@ function run_simulation()
 
     plastic_states = [PlasticStateData() for _ in 1:n_cells]
     buffers = picard_buffers(plastic_states, C_tensor, mat.λ, V_u, dΩ, Ω, cell_points_cache)
-    H_prev = CellState(0.0,dΩ)
+    H_prev = zeros(n_cells)
     history = fatigue_state(dΩ)
     graph = crack_graph(Ω,V_s)
     root = notch_node(graph,a0,H/2)
@@ -779,7 +758,6 @@ function run_simulation()
 
     cell_centers = [sum(cell_coords[i]) / length(cell_coords[i]) for i in 1:n_cells]
     ψ_elastic = zeros(n_cells)
-    ψ_total = zeros(n_cells)
     peak_states = copy_plastic_state.(plastic_states)
     εp_eq_before_cycle = zeros(n_cells)
     stress_end = zeros(n_cells)
@@ -789,6 +767,9 @@ function run_simulation()
     plot_max_sigmaeq = 1e-8
     plot_max_alphabar = 1e-8
 
+    system = picard_system(sh, buffers)
+    unit_trial = sent_trial(V_u, 1.0)
+    unit_lift = displacement_rhs(system, unit_trial)
     while current_cycle < N_CYCLES
         current_cycle += 1
 
@@ -801,11 +782,9 @@ function run_simulation()
             εp_eq_before_cycle[i] = plastic_states[i].εp_eq
         end
         loaded_damage = sh
-        system = picard_system(loaded_damage, buffers)
-        g = phase_field_degradation ∘ loaded_damage
         for j in 0:length(levels)
             u_val = j == 0 ? last(levels) : levels[j]
-            uh = solve_displacement(system,plastic_states,u_val,uh,u_prev)
+            uh = solve_displacement(system,unit_lift,plastic_states,u_val,uh,u_prev)
             u_prev = u_val
             if j == length(levels) ÷ 2
                 uh_peak = uh
@@ -814,18 +793,17 @@ function run_simulation()
             for i in 1:n_cells
                 ps = plastic_states[i]
                 ψ_elastic[i] = tensile_elastic_strain_energy(system.strain[i],ps)
-                ψ_total[i] = ψ_elastic[i] + η_plastic * plastic_strain_energy(ps.εp_eq)
+                drive = ψ_elastic[i] + η_plastic * plastic_strain_energy(ps.εp_eq)
+                H_prev[i] = max(H_prev[i],drive)
+                observe_fatigue!(history,i,drive,j==0)
             end
-            drive = CellField(ψ_total,Ω)
-            update_state!((old,value)->(true,max(old,value)),H_prev,drive)
-            observe_fatigue!(history,g*drive;preload=j==0)
         end
-        commit_cycle!(history,1,αT)
-        H_field = project(H_prev)
+        commit_cycle!(history,loaded_damage,1,αT)
+        H_field = project(CellField(H_prev,Ω))
         f_field = project(history.factor)
         # Keep the damage used for equilibrium alongside the end-of-cycle update.
         sh = solve_phase_field(loaded_damage,H_field,f_field,V_s,U_s,dΩ)
-        α_values = evaluate(history.accumulated,history.points)
+        α_values = quadrature_samples(history.accumulated,history.points)
         ᾱ_accumulated = [mean(values) for values in α_values]
 
         max_εp_eq = maximum(ps.εp_eq for ps in plastic_states)
@@ -948,7 +926,7 @@ function run_simulation()
 
         progress = SAVE_PROGRESS_VTK && next_vtk_idx <= length(VTK_A_LEVELS) && Δa >= VTK_A_LEVELS[next_vtk_idx]
         if needs_vtk || progress
-            f_values = [mean(values) for values in evaluate(history.factor,history.points)]
+            f_values = [mean(values) for values in quadrature_samples(history.factor,history.points)]
         end
         if needs_png || needs_vtk || progress || current_cycle <= 5
             for i in eachindex(plastic_states)
@@ -1069,6 +1047,10 @@ function run_simulation()
         if Δa >= 0.4
             println("\nStopping at the prescribed crack extension.")
             break
+        end
+        if current_cycle < N_CYCLES && get_free_dof_values(sh) != get_free_dof_values(loaded_damage)
+            system = picard_system(sh, buffers)
+            unit_lift = displacement_rhs(system, unit_trial)
         end
     end
 

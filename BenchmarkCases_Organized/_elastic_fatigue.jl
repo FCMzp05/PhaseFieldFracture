@@ -7,16 +7,58 @@ end
 
 @inline elastic_fatigue_energy(e) = amor_energy(e,lame_first,shear_modulus)
 
-# Eqs. (28)–(31). Evaluate strain energy once per quadrature point and
-# advance both histories. Preload only resets the reference for the range.
-function observe_elastic!(H, history, s, u; preload=false)
-    function observe(old, previous, increment, energy, weight)
-        current = weight * energy
-        change = preload ? 0.0 : max(current - previous, 0.0)
-        return true, max(old, energy), current, increment + change
-    end
+function fatigue_state(dΩ)
+    points = get_cell_points(dΩ)
+    (; points, H=CellState(0.0,points), peak=CellState(0.0,points),
+       accumulated=CellState(0.0,points), factor=CellState(1.0,points))
+end
+
+# With constant s and nonnegative proportional loading the Amor energy
+# scales as (u_app / U_MAX)^2. Only the loading branch adds to the range.
+# Refresh the peak once for each new s, before advancing the next cycle.
+function update_elastic_peak!(history, s, u)
     energy = elastic_fatigue_energy ∘ symmetric_gradient(u)
-    update_state!(observe, H, history.previous, history.increment, energy, phase_degradation ∘ s)
+    update_state!(history.H, history.peak, energy, phase_degradation ∘ s) do H, _, ψ, g
+        return true, max(H, ψ), g * ψ
+    end
+end
+
+function accumulate_elastic!(history, R, threshold)
+    accumulated = quadrature_samples(history.accumulated, history.points)
+    peak = quadrature_samples(history.peak, history.points)
+    factor = quadrature_samples(history.factor, history.points)
+    accumulate_elastic!(accumulated, peak, factor, 1 - R^2, threshold)
+end
+
+# CellState exposes abstract arrays. Dispatch once on the concrete storage
+# so the quadrature loop operates on scalar values without boxing.
+function accumulate_elastic!(accumulated, peak, factor, amplitude, threshold)
+    changed = false
+    αmax = 0.0
+    for cell in eachindex(accumulated)
+        a, p, f = accumulated[cell], peak[cell], factor[cell]
+        for q in eachindex(a)
+            a[q] += amplitude * p[q]
+            αmax = max(αmax, a[q])
+            next = fatigue_factor(a[q], threshold)
+            changed |= next != f[q]
+            f[q] = next
+        end
+    end
+    return changed, αmax
+end
+
+function finish_elastic_cycle!(history, s, R, fresh_peak, project, solve_at1)
+    changed, αmax = accumulate_elastic!(history, R, αT)
+    # If the previous solve left s unchanged, H and the upper bound also
+    # repeat. Only an exactly identical factor permits skipping that solve.
+    if fresh_peak || changed
+        next = solve_at1(s, project(history.H), project(history.factor))
+        if get_free_dof_values(next) != get_free_dof_values(s)
+            return next, true, αmax
+        end
+    end
+    return s, false, αmax
 end
 
 # cycle_levels checks 0 ≤ R < 1 and U_MAX > 0. With fixed s, homogeneous

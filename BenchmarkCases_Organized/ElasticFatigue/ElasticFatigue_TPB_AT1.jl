@@ -110,23 +110,6 @@ end
     α <= threshold ? 1.0 : (2threshold / (α + threshold))^2
 end
 
-# Gridap writes the returned states into the leading arguments of update_state!.
-# All state fields must refer to the very same quadrature points.
-function fatigue_state(dΩ)
-    points = get_cell_points(dΩ)
-    (;points, previous=CellState(0.0,points), increment=CellState(0.0,points),
-      accumulated=CellState(0.0,points), factor=CellState(1.0,points))
-end
-
-function commit_cycle!(history, jump, threshold)
-    jump > 0 || throw(ArgumentError("Cycle jump must be positive"))
-    function commit(accumulated,increment,factor)
-        total = accumulated + jump * increment
-        return true, total, 0.0, fatigue_factor(total,threshold)
-    end
-    update_state!(commit,history.accumulated,history.increment,history.factor)
-end
-
 # Map scalar P1 DOF ids to physical points through the cell-local numbering.
 # The four fatigue problems impose no Dirichlet data on the phase field.
 function crack_graph(Ω, V)
@@ -335,7 +318,6 @@ function run_case(model, case_label::String, R_ratio::Float64, output_dir::Strin
     root = notch_node(graph,L/2,CH)
     sh = interpolate_everywhere(x->1.0,U_s)
     history = fatigue_state(dΩ)
-    Hplus = CellState(0.0,history.points)
     levels = cycle_levels(U_MAX,R_ratio,N_STEPS_PER_CYCLE)
     cycles, advance, loads, displacements = [0.0], [0.0], [0.0], [0.0]
     # Locate the probe with the same discontinuous cell field as the output.
@@ -347,33 +329,32 @@ function run_case(model, case_label::String, R_ratio::Float64, output_dir::Strin
         println(io,join((0,0,0,0,0,L/2,CH,0,0,1,0),','))
         peak, peak_force = peak_response(sh)
         surface = crack_surface(sh)
+        fresh_peak = true
+        accumulated = quadrature_samples(history.accumulated, history.points)
+        peak_drive = quadrature_samples(history.peak, history.points)
         for cycle in 1:N_CYCLES
-            if R_ratio > 0
-                preload = scaled_displacement(peak,V_u,last(levels))
-                observe_elastic!(Hplus,history,sh,preload;preload=true)
-            end
+            fresh_peak && update_elastic_peak!(history,sh,peak)
+            # Reconstruct every CSV probe sample at the running maximum
+            # load. No intermediate displacement field is needed for it.
+            αstart = mean(accumulated[probe_cell])
+            αpeak = mean(peak_drive[probe_cell])
+            max_ratio_sq = R_ratio^2
             for (i,v) in enumerate(levels)
                 step = (cycle-1)*N_STEPS_PER_CYCLE + i
                 count = step/N_STEPS_PER_CYCLE
-                uh = scaled_displacement(peak,V_u,v)
-                observe_elastic!(Hplus,history,sh,uh)
+                max_ratio_sq = max(max_ratio_sq, (v/U_MAX)^2)
+                αprobe = max(0.0, αstart + αpeak * (max_ratio_sq - R_ratio^2))
                 if i == N_STEPS_PER_CYCLE
-                    commit_cycle!(history,1,αT)
-                    Hfield = project(Hplus)
-                    factor = project(history.factor)
-                    sh = solve_at1(sh,Hfield,factor)
-                    surface = crack_surface(sh)
-                    peak, peak_force = peak_response(sh)
-                    uh = scaled_displacement(peak,V_u,v)
-                    damage = 1 .- get_free_dof_values(sh)
-                    # Crack extension is measured vertically from the notch tip.
-                    tip,_ = connected_front(graph,damage,root,1-DAMAGE_TOL;axis=2)
+                    sh, fresh_peak, _ = finish_elastic_cycle!(history,sh,R_ratio,fresh_peak,project,solve_at1)
+                    αprobe = max(0.0, mean(accumulated[probe_cell]))
+                    if fresh_peak
+                        surface = crack_surface(sh)
+                        peak, peak_force = peak_response(sh)
+                        damage = 1 .- get_free_dof_values(sh)
+                        tip,_ = connected_front(graph,damage,root,1-DAMAGE_TOL;axis=2)
+                    end
                 end
                 load = (v / U_MAX) * peak_force
-                # Cell averages preserve bounds at VTU vertices and avoid a global solve per substep.
-                accumulated = evaluate(history.accumulated,history.points)
-                increment = evaluate(history.increment,history.points)
-                αprobe = max(0.0, mean(accumulated[probe_cell]) + mean(increment[probe_cell]))
                 fprobe = fatigue_factor(αprobe,αT)
                 push!(cycles,count)
                 push!(advance,tip[2]-CH)
@@ -383,8 +364,9 @@ function run_case(model, case_label::String, R_ratio::Float64, output_dir::Strin
                                  tip[2]-CH,αprobe,fprobe,surface),','))
                 if i == N_STEPS_PER_CYCLE
                     if cycle % SAVE_CYCLE_INTERVAL == 0 || cycle in (1,120,280,400,N_CYCLES)
-                        total = CellField([mean(a)+mean(b) for (a,b) in zip(accumulated,increment)],Ω)
-                        f_out = CellField([mean(v) for v in evaluate(history.factor,history.points)],Ω)
+                        uh = scaled_displacement(peak,V_u,v)
+                        total = CellField([mean(a) for a in accumulated],Ω)
+                        f_out = CellField([mean(v) for v in quadrature_samples(history.factor,history.points)],Ω)
                         writevtk(Ω,joinpath(output_dir,@sprintf("cycle_%04d",cycle)),
                             cellfields=["u"=>uh,"uh"=>uh,"s"=>sh,"d"=>1.0-sh,
                                         "epsi"=>symmetric_gradient(uh), "sigmaeq"=>sigmaeq ∘ symmetric_gradient(uh),
