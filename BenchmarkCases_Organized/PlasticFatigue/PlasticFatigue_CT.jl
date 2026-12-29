@@ -476,6 +476,7 @@ function create_CT_mesh(h_fine_local::Float64, h_coarse_local::Float64; output_d
 
     mesh_file = joinpath(output_dir, "CT_mesh.msh")
     gmsh.write(mesh_file)
+    GUI_RUN_MODE == "mesh" && mesh_progress("GENERATED", length(gmsh.model.mesh.getElementsByType(2)[1]))
     gmsh.finalize()
     println("  Mesh saved: $(mesh_file)")
     return mesh_file
@@ -498,13 +499,9 @@ function plot_mesh(mesh_file::String; output_dir::String = OUTPUT_DIR)
              guidefontsize = 15, tickfontsize = 8, tick_direction = :in,
              foreground_color_axis = :black, foreground_color_border = :black,
              foreground_color_guide = :black)
-    for i in 1:(length(tri_nodes) ÷ 3)
-        ids = tri_nodes[3*(i-1)+1:3*i]
-        pts = [node_map[Int(id)] for id in ids]
-        xs = [pt[1] for pt in pts]
-        ys = [pt[2] for pt in pts]
-        plot!(p, Shape(xs, ys), fillcolor = :white, linecolor = :gray55, linewidth = 0.12)
-    end
+    triangles = ((node_map[Int(tri_nodes[k])] for k in i:(i + 2)) for i in 1:3:length(tri_nodes))
+    xs, ys = mesh_outline_xy(triangles)
+    plot!(p, xs, ys; seriestype=:path, linecolor=:gray55, linewidth=0.12, label=false)
     savefig(p, joinpath(output_dir, "mesh_CT.png"))
     gmsh.finalize()
 end
@@ -833,9 +830,12 @@ end
 
 function build_mesh_assets_only()
     mkpath(OUTPUT_DIR)
+    mesh_progress("GENERATING")
     mesh_file = create_CT_mesh(h_fine, h_coarse; output_dir = OUTPUT_DIR)
+    mesh_progress("RENDERING")
     plot_mesh(mesh_file; output_dir = OUTPUT_DIR)
     println("Mesh stage completed.")
+    flush(stdout)
 end
 
 function main()

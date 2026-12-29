@@ -4,6 +4,29 @@ import JSON
 
 export load_runtime_override, runtime_params, runtime_output_dir, runtime_run_dir, runtime_run_id
 export get_float, get_int, get_bool, get_string
+export mesh_outline_xy, mesh_progress
+
+function mesh_progress(stage, details="")
+    println("MESH ", stage, isempty(string(details)) ? "" : " $details")
+    flush(stdout)
+end
+
+# A separate closed path per cell prevents stray edges between disconnected cells.
+function mesh_outline_xy(cells)
+    xs, ys = Float64[], Float64[]
+    sizehint!(xs, 5 * length(cells))
+    sizehint!(ys, 5 * length(cells))
+    for vertices in cells
+        start = length(xs) + 1
+        for point in vertices
+            push!(xs, point[1])
+            push!(ys, point[2])
+        end
+        push!(xs, xs[start], NaN)
+        push!(ys, ys[start], NaN)
+    end
+    return xs, ys
+end
 
 function load_runtime_override(args, expected_case=nothing)::Dict{String,Any}
     isempty(args) && return Dict{String,Any}()

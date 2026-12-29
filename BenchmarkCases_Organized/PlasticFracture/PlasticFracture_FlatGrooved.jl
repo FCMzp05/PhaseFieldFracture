@@ -316,6 +316,7 @@ function create_mesh(output_dir::String)
 
     mesh_file = joinpath(output_dir, "mesh.msh")
     gmsh.write(mesh_file)
+    GUI_RUN_MODE == "mesh" && mesh_progress("GENERATED", n_tri)
     gmsh.finalize()
     return mesh_file
 end
@@ -502,13 +503,8 @@ function plot_mesh_png(Ω, output_dir)
              tick_direction=:in, foreground_color_axis=:black,
              foreground_color_border=:black, foreground_color_guide=:black)
 
-    for i in 1:nc
-        verts = cell_coords[i]
-        xs = [v[1] for v in verts]; push!(xs, xs[1])
-        ys = [v[2] for v in verts]; push!(ys, ys[1])
-        plot!(p, xs, ys, linecolor=:gray55, linewidth=0.15, label="")
-    end
-
+    xs, ys = mesh_outline_xy(cell_coords)
+    plot!(p, xs, ys; seriestype=:path, linecolor=:gray55, linewidth=0.15, label=false)
     savefig(p, joinpath(output_dir, "geometry_mesh.png"))
     closeall()
 end
@@ -794,10 +790,12 @@ function build_mesh_assets_only()
     for scan_case in HISO_SCAN
         case_dir = joinpath(BASE_OUTPUT_DIR, scan_case.label)
         mkpath(case_dir)
+        mesh_progress("GENERATING", scan_case.label)
         mesh_file = create_mesh(case_dir)
         model = GmshDiscreteModel(mesh_file)
         Ω = Triangulation(model)
         writevtk(model, joinpath(case_dir, "mesh"))
+        mesh_progress("RENDERING")
         plot_mesh_png(Ω, case_dir)
         println("  mesh ready: $(scan_case.label)")
     end
@@ -807,6 +805,7 @@ function main()
     if GUI_RUN_MODE == "mesh"
         build_mesh_assets_only()
         println("Mesh stage completed.")
+        flush(stdout)
         return
     end
     run_simulation()

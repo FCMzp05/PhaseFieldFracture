@@ -334,6 +334,7 @@ function create_mesh(case_dir::String, geom::GeometryCase)
 
     mesh_file = joinpath(case_dir, "mesh_double_notched.msh")
     gmsh.write(mesh_file)
+    GUI_RUN_MODE == "mesh" && mesh_progress("GENERATED", n_tri)
     gmsh.finalize()
     return mesh_file
 end
@@ -514,13 +515,8 @@ function plot_mesh_png(Ω, output_dir)
              tick_direction=:in, foreground_color_axis=:black,
              foreground_color_border=:black, foreground_color_guide=:black)
 
-    for i in 1:nc
-        verts = cell_coords[i]
-        xs = [v[1] for v in verts]; push!(xs, xs[1])
-        ys = [v[2] for v in verts]; push!(ys, ys[1])
-        plot!(p, xs, ys, linecolor=:gray55, linewidth=0.15, label="")
-    end
-
+    xs, ys = mesh_outline_xy(cell_coords)
+    plot!(p, xs, ys; seriestype=:path, linecolor=:gray55, linewidth=0.15, label=false)
     savefig(p, joinpath(output_dir, "mesh_double_notched.png"))
     closeall()
 end
@@ -805,9 +801,11 @@ function build_mesh_assets_only()
     for geom in CASES
         case_dir = joinpath(OUTPUT_DIR, geom.tag)
         mkpath(case_dir)
+        mesh_progress("GENERATING", geom.tag)
         mesh_file = create_mesh(case_dir, geom)
         model_mesh = GmshDiscreteModel(mesh_file)
         writevtk(model_mesh, joinpath(case_dir, "mesh"))
+        mesh_progress("RENDERING")
         plot_mesh_png(Triangulation(model_mesh), case_dir)
         println("  mesh ready: $(geom.tag)")
     end
@@ -817,6 +815,7 @@ function main()
     if GUI_RUN_MODE == "mesh"
         build_mesh_assets_only()
         println("Mesh stage completed.")
+        flush(stdout)
         return
     end
     run_simulation()

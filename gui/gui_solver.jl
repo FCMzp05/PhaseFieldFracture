@@ -247,7 +247,7 @@ end
 
 function clear_case_outputs(selected_case::String; mesh::Bool=false, compute::Bool=false)
     mkpath(OUTPUT_DIR)
-    if isfile(STOP_FLAG_PATH)
+    if !mesh && isfile(STOP_FLAG_PATH)
         rm(STOP_FLAG_PATH; force=true)
     end
     for name in readdir(OUTPUT_DIR)
@@ -462,6 +462,7 @@ function create_mesh(params::SentParams)
     gmsh.finalize()
 
     emit_info(@sprintf("%s mesh generated: nodes=%d trias=%d quads=%d", CASE_SENT, n_nodes, n_trias, n_quads))
+    emit_line("MESH GENERATED $(n_trias + n_quads)")
     return mesh_file
 end
 
@@ -530,6 +531,7 @@ function create_mesh(params::SensParams)
     gmsh.finalize()
 
     emit_info(@sprintf("%s mesh generated: nodes=%d trias=%d quads=%d", CASE_SENS, n_nodes, n_trias, n_quads))
+    emit_line("MESH GENERATED $(n_trias + n_quads)")
     return mesh_file
 end
 
@@ -709,14 +711,10 @@ function run_mesh_stage(params::CaseParams)
     prepare_mesh_output_dir(selected_case)
 
     emit_info("Starting $(selected_case) mesh stage")
+    emit_line("MESH GENERATING")
     mesh_file = create_mesh(params)
-    if maybe_stopped()
-        emit_info("Stopped by user")
-        emit_line("DONE")
-        return
-    end
-
     if ENABLE_PNG
+        emit_line("MESH RENDERING")
         mesh_png = joinpath(OUTPUT_DIR, mesh_png_name(selected_case))
         plot_mesh(mesh_file, mesh_png)
         emit_line("SNAPSHOT " * abspath(mesh_png))

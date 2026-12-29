@@ -377,6 +377,7 @@ function create_mesh(case_dir::String, y_left::Float64, y_right::Float64)
             REFINE_XMIN, REFINE_XMAX, y_band_min, y_band_max)
     println("  refinement = full-span horizontal band covering both precracks")
 
+    GUI_RUN_MODE == "mesh" && mesh_progress("GENERATED", n_trias)
     gmsh.finalize()
     return mesh_file
 end
@@ -388,12 +389,8 @@ function save_mesh_plot(cell_coords, out_file)
              xmirror=false, ymirror=false, guidefontsize=15, tickfontsize=8,
              tick_direction=:in, foreground_color_axis=:black,
              foreground_color_border=:black, foreground_color_guide=:black)
-    for pts in cell_coords
-        xs = [v[1] for v in pts]
-        ys = [v[2] for v in pts]
-        plot!(p, Shape(xs, ys), fillcolor=:white, fillalpha=0.0,
-              linecolor=:gray55, linewidth=0.2, label="")
-    end
+    xs, ys = mesh_outline_xy(cell_coords)
+    plot!(p, xs, ys; seriestype=:path, linecolor=:gray55, linewidth=0.2, label=false)
     savefig(p, out_file)
     closeall()
 end
@@ -608,11 +605,13 @@ function build_mesh_assets_only()
     for (case_label, y_left, y_right) in OFFSET_CASES
         case_dir = joinpath(OUTPUT_DIR, case_label)
         mkpath(case_dir)
+        mesh_progress("GENERATING", case_label)
         mesh_file = create_mesh(case_dir, y_left, y_right)
         model = GmshDiscreteModel(mesh_file)
         Ω = Triangulation(model)
         dΩ = Measure(Ω, 2)
         cell_coords = get_cell_coordinates(Ω)
+        mesh_progress("RENDERING")
         save_mesh_plot(cell_coords, joinpath(case_dir, "mesh.png"))
         println("  mesh ready: $(case_label)")
     end
@@ -622,6 +621,7 @@ function main()
     if GUI_RUN_MODE == "mesh"
         build_mesh_assets_only()
         println("Mesh stage completed.")
+        flush(stdout)
         return
     end
     run_all()

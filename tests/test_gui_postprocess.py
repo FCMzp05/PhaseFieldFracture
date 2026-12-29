@@ -1,4 +1,7 @@
+import io
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -170,6 +173,105 @@ class GuiPostprocessTests(unittest.TestCase):
         self.assertIsNotNone(sens_state["manifest"])
         self.assertTrue(sens_state["manifest_checked"])
 
+    def _wait_for_mesh(self, condition):
+        for _ in range(300):
+            if condition():
+                return
+            QTest.qWait(15)
+        self.fail(self.window.mesh_status_label.text())
+
+    def test_mesh_status_streams_and_requires_completion(self):
+        for worker in (
+            gui_main.ProtocolJuliaWorker("sens_shear", "SENS", self.temp_path / "params.json", "mesh"),
+            gui_main.BatchJuliaWorker("tpb_fatigue", self.temp_path / "tpb.jl", self.temp_path / "params.json", "mesh"),
+        ):
+            updates, result = [], []
+            worker.status_update.connect(updates.append)
+            worker.finished_state.connect(lambda *args: result.append(args))
+            with mock.patch.object(gui_main.subprocess, "Popen") as launch:
+                launch.return_value.stdout = io.StringIO(
+                    "MESH GENERATING\nMESH GENERATED 62527\nMESH RENDERING\nINFO saving preview\n"
+                )
+                launch.return_value.wait.return_value = 0
+                worker.run()
+            self.assertIn("Generating mesh", updates[0])
+            self.assertIn("62,527 elements", updates[1])
+            self.assertIn("Rendering preview", updates[-1])
+            self.assertFalse(result[0][0])
+
+    def test_cancel_mesh_restores_controls_and_preserves_previous_run(self):
+        self._open_window()
+        self.window.resize(1360, 820)
+        self.window.show()
+        real_popen = subprocess.Popen
+        for case_id, field, msh, png, done in (
+            ("sens_shear", "h_fine", "mesh_SENS.msh", "mesh_SENS.png", "DONE"),
+            ("tpb_fatigue", "hf", "BeamWithNotchSymThreePtBending.msh", "mesh.png", "Mesh stage completed."),
+        ):
+            self._select_case(case_id)
+            window = self.window
+            preview = self.temp_path / "fixture.png"
+            image = QImage(12, 12, QImage.Format_RGB32)
+            image.fill(QColor("white"))
+            self.assertTrue(image.save(str(preview)))
+
+            def launch_preview(cmd, **kwargs):
+                # Substitute a tiny Python process for Julia, including the render wait.
+                return real_popen([sys.executable, "-u", "-c", script, cmd[-1]], **kwargs)
+
+            with mock.patch.object(gui_main.subprocess, "Popen", side_effect=launch_preview), \
+                    mock.patch.object(gui_main.QMessageBox, "exec_", return_value=0) as popup:
+                complete = (
+                    "import json, sys, pathlib, shutil\n"
+                    "d = pathlib.Path(json.loads(pathlib.Path(sys.argv[1]).read_text())['output_dir'])\n"
+                    f"(d / {msh!r}).write_text('fixture')\n"
+                    f"shutil.copyfile({str(preview)!r}, d / {png!r})\n"
+                    "print('MESH GENERATED 32')\nprint('MESH RENDERING')\n"
+                    f"print({done!r})\n"
+                )
+                script = complete
+                window.generate_mesh_button.click()
+                self._wait_for_mesh(lambda: window.worker is None)
+                self.assertEqual(window.mesh_status_label.text(), "Ready · 32 elements")
+                prior = window._current_state()["manifest_path"]
+                self.assertTrue(prior.is_file())
+                saved = gui_main.latest_manifest_path(case_id).read_bytes()
+
+                script = "import time\nprint('MESH GENERATED 62527')\nprint('MESH RENDERING')\ntime.sleep(8)"
+                if case_id == "tpb_fatigue" and os.name == "posix":
+                    script = "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + script
+                window.generate_mesh_button.click()
+                self._wait_for_mesh(lambda: "Rendering preview" in window.mesh_status_label.text())
+                process = window.worker._process
+                self.assertTrue(window.cancel_mesh_button.isVisible())
+                self.assertTrue(window.cancel_mesh_button.isEnabled())
+                self.assertFalse(window.inputs[field].isEnabled())
+                window.cancel_mesh_button.click()
+                self._wait_for_mesh(lambda: window.worker is None)
+                self.assertNotEqual(process.poll(), 0)
+                self.assertIsNotNone(process.returncode)
+                self.assertEqual(window.mesh_status_label.text(), "Mesh cancelled.")
+                self.assertTrue(window.generate_mesh_button.isEnabled())
+                self.assertTrue(window.inputs[field].isEnabled())
+                self.assertFalse(window.cancel_mesh_button.isEnabled())
+                self.assertEqual(window._current_state()["manifest_path"], prior)
+                self.assertEqual(gui_main.latest_manifest_path(case_id).read_bytes(), saved)
+                popup.assert_not_called()
+
+                script = f"print({done!r})"
+                window.generate_mesh_button.click()
+                self._wait_for_mesh(lambda: window.worker is None)
+                self.assertIn("Mesh failed", window.mesh_status_label.text())
+                self.assertEqual(gui_main.latest_manifest_path(case_id).read_bytes(), saved)
+                popup.assert_called_once()
+
+                script = complete
+                window.generate_mesh_button.click()
+                self._wait_for_mesh(lambda: window.worker is None)
+                self.assertEqual(window.mesh_status_label.text(), "Ready · 32 elements")
+                self.assertNotEqual(window._current_state()["manifest_path"], prior)
+                self.assertTrue(prior.is_file())
+
     def test_julia_workers_keep_dependency_errors_and_tracebacks(self):
         raw = "ERROR: LoadError: ArgumentError: Package Gmsh [id] is required but does not seem to be installed:"
         for worker in (
@@ -179,7 +281,7 @@ class GuiPostprocessTests(unittest.TestCase):
             result = []
             worker.finished_state.connect(lambda *args: result.append(args))
             with mock.patch.object(gui_main.subprocess, "Popen") as launch:
-                launch.return_value.stdout = iter(["INFO Starting", raw, "Stacktrace:", "  [1] require"])
+                launch.return_value.stdout = io.StringIO(f"INFO Starting\n{raw}\nStacktrace:\n  [1] require\n")
                 launch.return_value.wait.return_value = 1
                 worker.run()
             self.assertFalse(result[0][0])

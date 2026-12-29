@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from collections import OrderedDict, deque
@@ -27,7 +28,7 @@ from PyQt5.QtCore import (
     pyqtSignal,
 )
 from PyQt5.QtGui import (
-    QColor, QFontDatabase, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
+    QColor, QFontDatabase, QIcon, QImageReader, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
 )
 from PyQt5.QtWidgets import (
     QAction,
@@ -970,7 +971,7 @@ class JuliaDiagnostics:
         return hint, "\n".join(context) + "\n\n" + original
 
 
-class ProtocolJuliaWorker(QThread):
+class _JuliaWorker(QThread):
     log_line = pyqtSignal(str)
     progress_update = pyqtSignal(float)
     step_update = pyqtSignal(float, float, float, int)
@@ -981,30 +982,72 @@ class ProtocolJuliaWorker(QThread):
     status_update = pyqtSignal(str)
     finished_state = pyqtSignal(bool, str, str, str)
 
-    def __init__(self, case_id: str, protocol_case_name: str, params_path: Path, run_mode: str):
+    def __init__(self, case_id: str, script_path: Path, params_path: Path, run_mode: str):
         super().__init__()
         self.case_id = case_id
-        self.protocol_case_name = protocol_case_name
+        self.script_path = script_path
         self.params_path = params_path
         self.run_mode = run_mode
         self._process = None
         self._stop_requested = False
         self.diagnostics = JuliaDiagnostics()
+        self.mesh_done = False
+        self.mesh_label = ""
+        self.mesh_count = ""
 
-    def stop(self):
-        self._stop_requested = True
-        STOP_FLAG.write_text("stop\n", encoding="utf-8")
-        self.status_update.emit("Stopping solver...")
-
-    def run(self):
-        solver_path = GUI_DIR / "gui_solver.jl"
-        cmd = [JULIA_COMMAND, str(solver_path), str(self.params_path)]
-        stage_label = "mesh" if self.run_mode == "mesh" else "compute"
-        self.status_update.emit(f"Launching Julia {self.protocol_case_name} {stage_label} stage...")
-        if self._stop_requested:
-            self.finished_state.emit(True, self.case_id, self.run_mode, "Stopped by user.")
+    def _signal_mesh(self, force=False):
+        process = self._process
+        if process is None or process.returncode is not None:
             return
         try:
+            if os.name == "posix":
+                # Only mesh jobs start a private session. Include their rendering subprocesses.
+                os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+            elif force:
+                process.kill()
+            else:
+                process.terminate()
+        except ProcessLookupError:
+            pass
+
+    def stop(self):
+        if self._stop_requested:
+            return
+        self._stop_requested = True
+        if self.run_mode == "mesh":
+            self._signal_mesh()
+            QTimer.singleShot(1500, self._force_cancel_mesh)
+        else:
+            self._stop_compute()
+
+    def _force_cancel_mesh(self):
+        self._signal_mesh(force=True)
+
+    def _mesh_status(self, line):
+        if line.startswith("MESH GENERATING"):
+            self.mesh_label = line[len("MESH GENERATING"):].strip()
+            self.mesh_count = ""
+            self.status_update.emit("Generating mesh…" + (f"  {self.mesh_label}" if self.mesh_label else ""))
+        elif line.startswith("MESH GENERATED"):
+            count = line[len("MESH GENERATED"):].strip()
+            self.mesh_count = f" · {int(count):,} elements" if count.isdecimal() else ""
+            self.status_update.emit("Mesh generated" + self.mesh_count)
+        elif line == "MESH RENDERING":
+            label = f" · {self.mesh_label}" if self.mesh_label else ""
+            self.status_update.emit(f"Mesh generated{self.mesh_count}\nRendering preview…{label}")
+        elif line in ("DONE", "Mesh stage completed."):
+            self.mesh_done = True
+
+    def run(self):
+        mesh = self.run_mode == "mesh"
+        cmd = [JULIA_COMMAND, str(self.script_path), str(self.params_path)]
+        if not mesh:
+            self.status_update.emit(f"Launching {self.script_path.name}…")
+        success = False
+        message = ""
+        try:
+            if self._stop_requested:
+                return
             self._process = subprocess.Popen(
                 cmd,
                 cwd=str(REPO_ROOT),
@@ -1015,37 +1058,55 @@ class ProtocolJuliaWorker(QThread):
                 errors="replace",
                 bufsize=1,
                 env=julia_subprocess_env(),
+                start_new_session=mesh and os.name == "posix",
             )
-        except OSError as exc:
-            self.finished_state.emit(False, self.case_id, self.run_mode, f"Could not launch Julia. {exc}")
-            return
-
-        success = False
-        message = "Solver finished."
-        try:
+            # A cancellation may arrive while the child process is starting.
+            if self._stop_requested and mesh:
+                self._signal_mesh(force=True)
             assert self._process.stdout is not None
-            for raw_line in self._process.stdout:
-                self.diagnostics.record(raw_line)
-                line = raw_line.rstrip()
-                if not line:
-                    continue
-                self.log_line.emit(line)
-                self._handle_protocol(line)
-
+            with self._process.stdout as stream:
+                for raw_line in stream:
+                    self.diagnostics.record(raw_line)
+                    line = raw_line.rstrip()
+                    if not line or (mesh and self._stop_requested):
+                        continue
+                    self.log_line.emit(line)
+                    if mesh:
+                        self._mesh_status(line)
+                    else:
+                        self._handle_protocol(line)
             return_code = self._process.wait()
-            if self._stop_requested:
-                success = True
-                message = "Stopped by user."
-            elif return_code == 0:
-                success = True
-                message = "Mesh generated." if self.run_mode == "mesh" else "Run completed."
-            else:
+            if return_code != 0:
                 message = self.diagnostics.summary(return_code)
+            elif mesh and not self.mesh_done:
+                message = "Julia exited before confirming the mesh preview."
+            else:
+                success = True
+                message = "Mesh generated." if mesh else "Run completed."
+                if not mesh and not self._stop_requested:
+                    self.progress_update.emit(100.0)
         except Exception as exc:
-            message = self.diagnostics.summary(self._process.poll()) if self.diagnostics.error else f"Worker error: {exc}"
+            message = f"Could not launch Julia. {exc}" if self._process is None else f"Worker error: {exc}"
+            if self._process is not None and mesh:
+                self._signal_mesh(force=True)
+                self._process.wait()
+            if self.diagnostics.error:
+                message = self.diagnostics.summary(self._process.poll())
             self.log_line.emit(message)
         finally:
+            if self._stop_requested:
+                success, message = not mesh, "Stopped by user."
             self.finished_state.emit(success, self.case_id, self.run_mode, message)
+
+
+class ProtocolJuliaWorker(_JuliaWorker):
+    def __init__(self, case_id: str, protocol_case_name: str, params_path: Path, run_mode: str):
+        super().__init__(case_id, GUI_DIR / "gui_solver.jl", params_path, run_mode)
+        self.protocol_case_name = protocol_case_name
+
+    def _stop_compute(self):
+        STOP_FLAG.write_text("stop\n", encoding="utf-8")
+        self.status_update.emit("Stopping solver...")
 
     def _handle_protocol(self, line: str):
         if line.startswith("INFO "):
@@ -1091,82 +1152,14 @@ class ProtocolJuliaWorker(QThread):
         self.step_update.emit(u_value, f_value * 1.0e-3, dmax, step)
 
 
-class BatchJuliaWorker(QThread):
-    log_line = pyqtSignal(str)
-    progress_update = pyqtSignal(float)
-    step_update = pyqtSignal(float, float, float, int)
-    snapshot_update = pyqtSignal(str)
-    vtk_update = pyqtSignal(str)
-    displacement_update = pyqtSignal(str)
-    von_mises_update = pyqtSignal(str)
-    status_update = pyqtSignal(str)
-    finished_state = pyqtSignal(bool, str, str, str)
-
-    def __init__(self, case_id: str, script_path: Path, params_path: Path, run_mode: str):
-        super().__init__()
-        self.case_id = case_id
-        self.script_path = script_path
-        self.params_path = params_path
-        self.run_mode = run_mode
-        self._process = None
-        self._stop_requested = False
-        self.diagnostics = JuliaDiagnostics()
-
-    def stop(self):
-        self._stop_requested = True
+class BatchJuliaWorker(_JuliaWorker):
+    def _stop_compute(self):
         self.status_update.emit("Stopping benchmark...")
         if self._process is not None and self._process.poll() is None:
             self._process.terminate()
 
-    def run(self):
-        cmd = [JULIA_COMMAND, str(self.script_path), str(self.params_path)]
-        stage_label = "mesh" if self.run_mode == "mesh" else "compute"
-        self.status_update.emit(f"Launching benchmark script: {self.script_path.name} [{stage_label}]")
-        if self._stop_requested:
-            self.finished_state.emit(True, self.case_id, self.run_mode, "Stopped by user.")
-            return
-        try:
-            self._process = subprocess.Popen(
-                cmd,
-                cwd=str(REPO_ROOT),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                env=julia_subprocess_env(),
-            )
-        except OSError as exc:
-            self.finished_state.emit(False, self.case_id, self.run_mode, f"Could not launch Julia. {exc}")
-            return
-
-        success = False
-        message = "Benchmark finished."
-        try:
-            assert self._process.stdout is not None
-            for raw_line in self._process.stdout:
-                self.diagnostics.record(raw_line)
-                line = raw_line.rstrip()
-                if not line:
-                    continue
-                self.log_line.emit(line)
-                self.status_update.emit(line)
-            return_code = self._process.wait()
-            if self._stop_requested:
-                success = True
-                message = "Stopped by user."
-            elif return_code == 0:
-                success = True
-                self.progress_update.emit(100.0)
-                message = "Batch mesh completed." if self.run_mode == "mesh" else "Batch benchmark completed."
-            else:
-                message = self.diagnostics.summary(return_code)
-        except Exception as exc:
-            message = self.diagnostics.summary(self._process.poll()) if self.diagnostics.error else f"Worker error: {exc}"
-            self.log_line.emit(message)
-        finally:
-            self.finished_state.emit(success, self.case_id, self.run_mode, message)
+    def _handle_protocol(self, line):
+        self.status_update.emit(line)
 
 
 class VisualExportWorker(QThread):
@@ -1613,7 +1606,13 @@ class MainWindow(QMainWindow):
         self.generate_mesh_button = QPushButton("Generate Mesh")
         self.generate_mesh_button.setProperty("variant", "primary")
         self.generate_mesh_button.clicked.connect(self.start_mesh_generation)
-        left_layout.addWidget(self.generate_mesh_button, alignment=Qt.AlignRight)
+        self.cancel_mesh_button = QPushButton("Cancel")
+        self.cancel_mesh_button.clicked.connect(self.stop_run)
+        mesh_actions = QHBoxLayout()
+        mesh_actions.addStretch(1)
+        mesh_actions.addWidget(self.cancel_mesh_button)
+        mesh_actions.addWidget(self.generate_mesh_button)
+        left_layout.addLayout(mesh_actions)
 
         self.mesh_status_label = QLabel("")
         self.mesh_status_label.setObjectName("StatusCard")
@@ -2536,7 +2535,7 @@ class MainWindow(QMainWindow):
             toast_text = f"{'Mesh' if run_mode == 'mesh' else 'Compute'} stage completed."
         elif was_stopped:
             tone = "warning"
-            toast_text = f"{'Mesh' if run_mode == 'mesh' else 'Compute'} stage stopped."
+            toast_text = "Mesh cancelled." if run_mode == "mesh" else "Compute stage stopped."
         else:
             tone = "error"
             toast_text = message
@@ -3615,6 +3614,7 @@ class MainWindow(QMainWindow):
         self.active_case_id = None
         self._update_input_enabled_state()
         self.generate_mesh_button.setEnabled(case.is_ready and case.mesh_stage_enabled)
+        self.cancel_mesh_button.setEnabled(False)
         self.run_button.setEnabled(case.is_ready and (not case.mesh_stage_enabled or state["mesh_ready"]))
         self.stop_button.setEnabled(False)
         self._update_tab_availability()
@@ -3624,8 +3624,11 @@ class MainWindow(QMainWindow):
         self.active_case_id = case_id
         self._update_input_enabled_state()
         self.generate_mesh_button.setEnabled(False)
+        self.cancel_mesh_button.setEnabled(run_mode == "mesh")
         self.run_button.setEnabled(False)
-        self.stop_button.setEnabled(True)
+        self.stop_button.setEnabled(run_mode == "compute")
+        if run_mode == "mesh":
+            self.tabs.setTabEnabled(self.compute_tab_index, False)
         self.tabs.setTabEnabled(self.post_tab_index, False)
         self.tabs.setCurrentIndex(self.mesh_tab_index if run_mode == "mesh" else self.compute_tab_index)
 
@@ -4186,6 +4189,8 @@ class MainWindow(QMainWindow):
     def set_status(self, text: str):
         state = self._active_state()
         if self.active_run_mode == "mesh":
+            if self.worker is not None and self.worker._stop_requested:
+                return
             state["mesh_status"] = text
             if self.active_case_id == self.current_case:
                 self.mesh_status_label.setText(text)
@@ -4398,7 +4403,7 @@ class MainWindow(QMainWindow):
 
     def _start_worker(self, run_mode: str, params, case, run_profile: str, scan_cases):
         self.cleanup_runtime_params()
-        if STOP_FLAG.exists():
+        if run_mode == "compute" and STOP_FLAG.exists():
             STOP_FLAG.unlink()
 
         self.active_run_id = make_run_id(case.case_id)
@@ -4419,6 +4424,8 @@ class MainWindow(QMainWindow):
             )
             self.worker = BatchJuliaWorker(case.case_id, case.script_abspath, params_path, run_mode)
 
+        self.worker.setParent(self)
+        self.worker.finished.connect(self.worker.deleteLater)
         self.worker.log_line.connect(self.append_log)
         self.worker.progress_update.connect(self.update_progress)
         self.worker.step_update.connect(self.update_step)
@@ -4432,6 +4439,8 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
     def start_mesh_generation(self):
+        if self.worker is not None:
+            return
         case = self._current_case_def()
         if not case.is_ready:
             QMessageBox.warning(self, "Planned Case", "This benchmark is listed but not integrated yet.")
@@ -4447,9 +4456,8 @@ class MainWindow(QMainWindow):
             return
         run_profile = self._current_state()["run_profile"]
 
-        self._invalidate_case_mesh_state(self.current_case, clear_log=True)
-        self._apply_case_state_to_ui()
-        self._current_state()["mesh_status"] = f"Generating {case.display_name} mesh..."
+        self._current_state()["log_lines"].clear()
+        self._current_state()["mesh_status"] = "Generating mesh…"
         self.mesh_status_label.setText(self._current_state()["mesh_status"])
         self.log_box.clear()
         self._show_outline(False)
@@ -4484,6 +4492,9 @@ class MainWindow(QMainWindow):
     def stop_run(self):
         if self.worker is None:
             return
+        if self.active_run_mode == "mesh":
+            self.cancel_mesh_button.setEnabled(False)
+            self.set_status("Cancelling mesh…")
         self.worker.stop()
         self.stop_button.setEnabled(False)
 
@@ -4541,6 +4552,13 @@ class MainWindow(QMainWindow):
             run_dir_path=self.active_run_dir,
             runtime_params_path=self.runtime_params_path,
         )
+        if self.active_run_mode == "mesh":
+            paths = [Path(p) for p in manifest.mesh_paths] if manifest else []
+            meshes = {p.parent for p in paths if p.suffix == ".msh" and p.stat().st_size}
+            previews = {p.parent for p in paths if p.suffix == ".png" and not QImageReader(str(p)).read().isNull()}
+            expected = len(self.case_states[case.case_id]["scan_cases"]) or 1
+            if len(meshes) != expected or previews != meshes:
+                raise ValueError("Missing or unreadable mesh or preview. Generate the mesh again.")
         if manifest is None:
             return None, None
         archived_manifest = run_manifest_path(case.case_id, self.active_run_id)
@@ -4549,29 +4567,35 @@ class MainWindow(QMainWindow):
         return archived_manifest, manifest
 
     def on_worker_finished(self, success: bool, case_id: str, run_mode: str, message: str):
-        if STOP_FLAG.exists():
+        if run_mode == "compute" and STOP_FLAG.exists():
             STOP_FLAG.unlink()
 
         diagnostics = getattr(self.worker, "diagnostics", None)
-        was_stopped = message == "Stopped by user."
+        was_stopped = message == "Stopped by user." or bool(getattr(self.worker, "_stop_requested", False))
         case = CASE_DEFINITIONS[case_id]
         state = self.case_states[case_id]
-
-        if success and not was_stopped:
-            manifest_path, manifest = self._build_manifest_after_run(case)
-            if manifest is not None and manifest_path is not None:
-                self._apply_manifest_to_state(case_id, manifest_path, manifest)
-                self._start_visual_export_worker(case, manifest, manifest_path)
-            if run_mode == "mesh":
-                state["mesh_status"] = "Mesh ready."
+        if was_stopped:
+            message = "Mesh cancelled." if run_mode == "mesh" else "Stopped by user."
+        elif success:
+            try:
+                manifest_path, manifest = self._build_manifest_after_run(case)
+            except (OSError, ValueError) as exc:
+                success, message = False, str(exc)
             else:
-                state["compute_completed"] = True
-                state["compute_status"] = message
+                if manifest is not None and manifest_path is not None:
+                    if run_mode == "mesh":
+                        self._clear_case_compute_outputs(case_id, clear_log=False)
+                    self._apply_manifest_to_state(case_id, manifest_path, manifest)
+                    self._start_visual_export_worker(case, manifest, manifest_path)
+                if run_mode == "mesh":
+                    n_cases = len(state["scan_cases"])
+                    message = f"Ready · {n_cases} meshes" if n_cases > 1 else "Ready" + getattr(self.worker, "mesh_count", "")
+                else:
+                    state["compute_completed"] = True
+        if run_mode == "mesh":
+            state["mesh_status"] = message if success or was_stopped else f"Mesh failed. {message}"
         else:
-            if run_mode == "mesh":
-                state["mesh_status"] = message
-            else:
-                state["compute_status"] = message
+            state["compute_status"] = message
 
         self.worker = None
         self.active_case_id = None
@@ -4584,7 +4608,7 @@ class MainWindow(QMainWindow):
             self._set_idle_state()
             self._show_run_feedback(run_mode, success, was_stopped, message)
 
-        if not success:
+        if not success and not was_stopped:
             hint, details = (diagnostics or JuliaDiagnostics()).report(message)
             stage = "Mesh generation" if run_mode == "mesh" else "Computation"
             dialog = QMessageBox(QMessageBox.Critical, f"{stage} failed", "", QMessageBox.Close, self)
@@ -4614,9 +4638,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self.worker is not None and self.worker.isRunning():
-            self.worker.stop()
+            self.stop_run()
             event.ignore()
-            self._show_toast("Stopping the solver. Close again when it has stopped.", "warning")
+            text = "Cancelling mesh…" if self.active_run_mode == "mesh" else "Stopping the solver…"
+            self._show_toast(text, "warning")
             return
         if any(worker.isRunning() for worker in self.visual_export_workers.values()):
             event.ignore()

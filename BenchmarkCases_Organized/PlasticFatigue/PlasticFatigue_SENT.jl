@@ -601,6 +601,7 @@ function create_mesh()
     println("  Mesh nodes: $(n_nodes)")
     println("  Crack band: h=$(h_fine)mm, far field: h=$(h_coarse)mm")
 
+    GUI_RUN_MODE == "mesh" && mesh_progress("GENERATED", length(gmsh.model.mesh.getElementsByType(2)[1]))
     gmsh.finalize()
     return mesh_file
 end
@@ -617,16 +618,12 @@ function plot_mesh(model)
                 tick_direction=:in, foreground_color_axis=:black,
                 foreground_color_border=:black, foreground_color_guide=:black)
 
-        for i_cell in 1:num_cells(Ω)
-            verts = cell_coords[i_cell]
-            xs = [v[1] for v in verts]
-            ys = [v[2] for v in verts]
-            plot!(p, Shape(xs, ys), fillcolor=:white, linecolor=:gray55, linewidth=0.3)
-        end
-
+        xs, ys = mesh_outline_xy(cell_coords)
+        plot!(p, xs, ys; seriestype=:path, linecolor=:gray55, linewidth=0.3, label=false)
         savefig(p, joinpath(OUTPUT_DIR, "mesh.png"))
         println("  Mesh plot saved: mesh.png")
     catch e
+        GUI_RUN_MODE == "mesh" && rethrow()
         @warn "Mesh plot failed: $e"
     end
 end
@@ -1188,11 +1185,14 @@ end
 
 function build_mesh_assets_only()
     mkpath(OUTPUT_DIR)
+    mesh_progress("GENERATING")
     mesh_file = create_mesh()
     model = GmshDiscreteModel(mesh_file)
     writevtk(model, joinpath(OUTPUT_DIR, "mesh"))
+    mesh_progress("RENDERING")
     plot_mesh(model)
     println("Mesh stage completed.")
+    flush(stdout)
 end
 
 function plot_results(cycles, lengths, time_history)

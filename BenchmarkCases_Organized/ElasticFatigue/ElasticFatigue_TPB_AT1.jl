@@ -317,6 +317,7 @@ function create_mesh(mesh_file::String)
     println("  triangles = $(n_tris)")
     println("  hf = $(round(hf, digits=5)) mm, h_tip = $(round(hfc, digits=5)) mm, h_coarse = $(round(h, digits=5)) mm")
     gmsh.finalize()
+    GUI_RUN_MODE == "mesh" && mesh_progress("GENERATED", n_tris)
 end
 
 function plot_mesh(mesh_file::String, output_dir::String)
@@ -335,13 +336,9 @@ function plot_mesh(mesh_file::String, output_dir::String)
              xmirror=false, ymirror=false, guidefontsize=15, tickfontsize=8,
              tick_direction=:in, foreground_color_axis=:black,
              foreground_color_border=:black, foreground_color_guide=:black)
-    for i in 1:(length(tri_nodes) ÷ 3)
-        ids = tri_nodes[3*(i-1)+1:3*i]
-        pts = [node_map[Int(id)] for id in ids]
-        xs = [pt[1] for pt in pts]
-        ys = [pt[2] for pt in pts]
-        plot!(p, Shape(xs, ys), fillcolor=:white, linecolor=:gray55, linewidth=0.12)
-    end
+    triangles = ((node_map[Int(tri_nodes[k])] for k in i:(i + 2)) for i in 1:3:length(tri_nodes))
+    xs, ys = mesh_outline_xy(triangles)
+    plot!(p, xs, ys; seriestype=:path, linecolor=:gray55, linewidth=0.12, label=false)
     savefig(p, joinpath(output_dir, "mesh.png"))
     gmsh.finalize()
 end
@@ -457,7 +454,9 @@ end
 function prepare_mesh_assets()
     mkpath(OUTPUT_ROOT)
     mesh_file = joinpath(OUTPUT_ROOT, "BeamWithNotchSymThreePtBending.msh")
+    GUI_RUN_MODE == "mesh" && mesh_progress("GENERATING")
     create_mesh(mesh_file)
+    GUI_RUN_MODE == "mesh" && mesh_progress("RENDERING")
     plot_mesh(mesh_file, OUTPUT_ROOT)
     return mesh_file
 end
@@ -472,6 +471,7 @@ function main()
     mesh_file = prepare_mesh_assets()
     if GUI_RUN_MODE == "mesh"
         println("Mesh stage completed.")
+        flush(stdout)
         return
     end
     model = GmshDiscreteModel(mesh_file)
