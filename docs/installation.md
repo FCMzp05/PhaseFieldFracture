@@ -4,21 +4,21 @@
 
 ## Download
 
-Download the [v2.0 source ZIP](https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/PhaseFieldFracture-v2.0.0.zip) and extract it to a folder where you can save files. Keep the launchers, [Julia project](../Project.toml), `gui/`, `visual/` and `BenchmarkCases_Organized/` together.
+Download the [v2.0.1 ZIP file](https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.1/PhaseFieldFracture-v2.0.1.zip) and extract the entire folder to a writable location. Keep `launch/` alongside `gui/`, `visual/`, `BenchmarkCases_Organized/` and the [Julia project](../Project.toml).
 
 ## Desktop setup
 
-The installer targets 64-bit Windows on x64, macOS on Apple silicon or Intel, and Linux on x86-64 with glibc. Run the installer from a desktop session with internet access.
+Open the [launch folder](../launch/) and use the same file for setup and subsequent launches. The first launch requires a desktop session and an internet connection.
 
-| Platform | First launch | Later launches |
-| :-- | :-- | :-- |
-| Windows | Double-click `Install-Windows.bat` | Double-click `Start-Windows.bat` |
-| macOS | Open `Install-macOS.command` | Open `Start-macOS.command` |
-| Linux | Run `bash install-linux.sh` | Run `bash start-linux.sh` |
+| Platform | In the `launch` folder |
+| :-- | :-- |
+| Windows x64 | Double-click `Windows.bat` |
+| macOS, Apple silicon or Intel | Double-click `macOS.command` |
+| Linux x86-64 with glibc | Open a terminal here and run `bash Linux.sh` |
 
-The installer uses Python 3.12 and creates a private environment for the [desktop packages](../requirements-gui.txt). If it cannot find a suitable Python, it uses [uv](https://docs.astral.sh/uv/guides/install-python/) to obtain one. A fresh download of uv or Julia must pass a SHA-256 check before extraction.
+The launcher creates a private Python 3.12 environment and installs the [desktop packages](../gui/requirements.txt). If Python 3.12 is unavailable, the launcher downloads it through [uv](https://docs.astral.sh/uv/guides/install-python/). The launcher checks each new uv or Julia archive against its SHA-256 digest before extraction.
 
-The workbench opens when setup finishes and reuses the same environment on subsequent launches. You can inspect saved runs without installing Julia.
+After setup, the workbench opens directly. You can inspect saved results before installing Julia. If setup stops midway, run the same launcher again to retry.
 
 ### Set up Julia
 
@@ -36,7 +36,7 @@ The launchers use these per-user folders by default.
 | macOS | `~/Library/Application Support/PhaseFieldFracture` |
 | Linux | `$XDG_DATA_HOME/PhaseFieldFracture` or `~/.local/share/PhaseFieldFracture` |
 
-To choose another location, set `PFF_HOME` to the same absolute path for both launchers. Run data stays in `gui/gui_results/` inside the source folder.
+To choose another location, set `PFF_HOME` to an absolute path before opening the launcher. Run data stays in `gui/gui_results/` inside the source folder.
 
 - Set `PFF_JULIA` to the full path of a Julia 1.12 executable to select a specific installation.
 - If you set `JULIA_PROJECT`, setup checks that project without modifying it. Unset the variable to use the private project.
@@ -53,7 +53,7 @@ Run the commands for your platform from the repository root with a 64-bit Python
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-gui.txt
+.\.venv\Scripts\python.exe -m pip install -r gui/requirements.txt
 .\.venv\Scripts\python.exe gui\gui_main.py
 ```
 
@@ -63,7 +63,7 @@ If you have Python 3.12 on your path without the [Python launcher](https://docs.
 
 ```bash
 python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements-gui.txt
+.venv/bin/python -m pip install -r gui/requirements.txt
 .venv/bin/python gui/gui_main.py
 ```
 
@@ -71,10 +71,10 @@ You can create the [virtual environment](https://docs.python.org/3.12/library/ve
 
 ### Linux with Conda
 
-The [Conda environment](../environment.yml) includes SciPy and pandas for the standalone plotting scripts.
+The [Conda environment](../gui/environment.yml) includes SciPy and pandas for the standalone plotting scripts.
 
 ```bash
-conda env create -f environment.yml
+conda env create -f gui/environment.yml
 conda activate gui_envs
 python gui/gui_main.py
 ```
@@ -91,13 +91,13 @@ The manually launched GUI uses the repository project by default. Keep the gener
 
 ## Updates
 
-Before updating, use **Save Results** to copy the runs you want to keep. Extract the new source into a separate folder and run its installer once. The launcher can reuse the Julia packages when only the version number changes.
+Before updating, use **Save Results** to copy the runs you want to keep. Extract the new ZIP into a separate folder and open its launcher. The launcher reuses the existing environment and updates the desktop packages when the requirements change. A version change alone leaves the Julia environment intact.
 
 ## Troubleshooting
 
-- **Windows.** Extract the ZIP before opening a batch file. If setup stops, read the terminal message and rerun `Install-Windows.bat`. For a manual install, check `Get-Command julia` in PowerShell.
-- **macOS.** If extraction removed the executable bit, run `bash Install-macOS.command` or `bash Start-macOS.command` in Terminal. Follow the system’s security prompts for downloaded software.
-- **Linux.** Qt 5 needs [XCB runtime libraries](https://doc.qt.io/qt-5/linux-requirements.html) on X11. On Wayland, use a compatible platform plugin or XWayland. Run `QT_DEBUG_PLUGINS=1 bash start-linux.sh` to identify missing libraries in the [Qt diagnostics](https://doc.qt.io/qt-5/deployment-plugins.html).
+- **Windows.** Extract the ZIP before opening a batch file. If setup stops, read the terminal message and rerun `launch\Windows.bat`. For a manual install, check `Get-Command julia` in PowerShell.
+- **macOS.** If extraction removed the executable bit, run `bash launch/macOS.command` from the extracted folder in Terminal. Follow the system’s security prompts for downloaded software.
+- **Linux.** Qt 5 needs [XCB runtime libraries](https://doc.qt.io/qt-5/linux-requirements.html) on X11. On Wayland, use a compatible platform plugin or XWayland. From the extracted folder, run `QT_DEBUG_PLUGINS=1 bash launch/Linux.sh` to identify missing libraries in the [Qt diagnostics](https://doc.qt.io/qt-5/deployment-plugins.html).
 - **Python packages.** Check your network and the availability of binary wheels for your system. On Linux, the Conda environment offers another installation route.
 - **Julia packages.** Read the setup log and select **Retry**. If you manage Julia yourself, check the project and depot shown in the error details.
-- **Saved results.** Leave **Keep previous results** enabled to reopen runs from the same source folder. Save a copy before turning it off.
+- **Saved results.** The workbench keeps previous results by default. Your choice in **Settings → Keep previous results** applies to this source folder. Save a copy before turning it off.

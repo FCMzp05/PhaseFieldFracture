@@ -538,8 +538,6 @@ def purge_transient_gui_results() -> None:
 
 
 def load_transient_cache_preference() -> bool:
-    if not TRANSIENT_CACHE_PREF_PATH.exists():
-        return False
     try:
         payload = json.loads(TRANSIENT_CACHE_PREF_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):

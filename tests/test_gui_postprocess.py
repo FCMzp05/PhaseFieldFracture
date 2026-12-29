@@ -29,7 +29,7 @@ class GuiPostprocessTests(unittest.TestCase):
 
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
-        self.temp_path = Path(self.tempdir.name)
+        self.temp_path = Path(self.tempdir.name).resolve()
         self.results_dir = self.temp_path / "gui_results"
         self.manifest_dir = self.results_dir / "manifests"
         self.runs_dir = self.results_dir / "runs"
@@ -1083,12 +1083,12 @@ class GuiPostprocessTests(unittest.TestCase):
         self.assertFalse(self.window._compute_curve_collapsed)
         self.assertFalse(self.window.curve_surface.isHidden())
         self.assertTrue(self.window.curve_toggle_button.isChecked())
-        self.assertFalse(self.window.keep_cache_action.isChecked())
+        self.assertTrue(self.window.keep_cache_action.isChecked())
         self.assertEqual(self.window.keep_cache_action.text(), "Keep previous results")
         self.assertEqual(self.window.more_button.accessibleName(), "Settings")
         self.assertIn(self.window.keep_cache_action, self.window.more_button.menu().actions())
 
-    def test_default_close_purges_transient_results(self):
+    def test_default_close_keeps_results_until_the_user_opts_out(self):
         run_dir = self.runs_dir / "sent_tension" / "sent_tension_20260402_000000"
         run_dir.mkdir(parents=True, exist_ok=True)
         payload_path = run_dir / "snap_SENT_0001.png"
@@ -1099,9 +1099,18 @@ class GuiPostprocessTests(unittest.TestCase):
         self.app.processEvents()
         self.window = None
 
+        self.assertTrue(payload_path.exists())
+        self.assertFalse(self.cache_pref_path.exists())
+        self._open_window()
+        self.window.keep_cache_action.trigger()
+        self.assertFalse(gui_main.load_transient_cache_preference())
+        self.window.close()
+        self.app.processEvents()
+        self.window = None
         self.assertFalse(run_dir.exists())
 
     def test_keep_temp_cache_menu_action_preserves_results_across_reopen(self):
+        gui_main.write_transient_cache_preference(False)
         run_dir = self.runs_dir / "sent_tension" / "sent_tension_20260402_000000"
         run_dir.mkdir(parents=True, exist_ok=True)
         payload_path = run_dir / "snap_SENT_0001.png"

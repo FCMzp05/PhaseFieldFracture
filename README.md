@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://doi.org/10.1016/j.advengsoft.2026.104222">Paper</a> |
-  <a href="https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/PhaseFieldFracture-v2.0.0.zip">Download</a> |
+  <a href="https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.1/PhaseFieldFracture-v2.0.1.zip">Download</a> |
   <a href="#quick-start">Quick Start</a> |
   <a href="#benchmarks">Benchmarks</a> |
   <a href="#citation">Citation</a>
@@ -14,13 +14,13 @@
 
 > **29 Dec 2026**
 >
-> [Version 2.0](https://github.com/FCMzp05/PhaseFieldFracture/releases/tag/v2.0.0) adds cross-platform installers and a redesigned workbench for comparing damage fields and force–displacement curves.
+> [Version 2.0.1](https://github.com/FCMzp05/PhaseFieldFracture/releases/tag/v2.0.1) uses one file to install and open the workbench on each platform.
 
 https://github.com/user-attachments/assets/4e81a2df-aa5b-4fd9-9d43-6c5248382d15
 
 <p align="center">
   <em>Damage evolution and force–displacement response of a double-notched specimen under biaxial loading.</em><br>
-  <a href="https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/workbench-demo.mp4">Download MP4</a>
+  <a href="https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.1/workbench-demo.mp4">Download MP4</a>
 </p>
 
 ## Overview
@@ -31,15 +31,17 @@ PhaseFieldFracture uses Julia and Gridap to simulate crack initiation and growth
 
 ## Quick start
 
-Extract the [source ZIP](https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/PhaseFieldFracture-v2.0.0.zip) to a writable folder and keep the directory structure intact. Run **Install** once to set up Python and open the workbench. Use **Start** to reopen it.
+Extract the [ZIP file](https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.1/PhaseFieldFracture-v2.0.1.zip) to a writable folder. Open `launch` and run the file for your platform.
 
-| Platform | Install | Start |
-| :-- | :-- | :-- |
-| Windows x64 | `Install-Windows.bat` | `Start-Windows.bat` |
-| macOS, Apple silicon or Intel | `Install-macOS.command` | `Start-macOS.command` |
-| Linux x86-64 with glibc | `bash install-linux.sh` | `bash start-linux.sh` |
+| Platform | Launcher |
+| :-- | :-- |
+| Windows x64 | Double-click `Windows.bat` |
+| macOS, Apple silicon or Intel | Double-click `macOS.command` |
+| Linux x86-64 with glibc | Run `bash Linux.sh` |
 
-Choose **Settings → Set up Julia** before generating your first mesh. You can browse saved results while the installer prepares the solver.
+The first launch sets up Python and opens the workbench. Open the same file to start the workbench again.
+
+Choose **Settings → Set up Julia** before generating your first mesh. You can browse saved results during setup.
 
 See the [setup guide](docs/installation.md) for system requirements, manual setup, Conda and troubleshooting.
 

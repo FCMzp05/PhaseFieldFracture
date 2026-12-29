@@ -22,36 +22,46 @@ class DesktopTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def test_install_retry_and_start_use_the_same_private_interpreter(self):
+    def test_launcher_retries_setup_and_reuses_the_private_environment(self):
         prefix = self.home / "gui-312"
         prefix.mkdir()
+        stamp = prefix / ".requirements"
+        self.assertEqual(desktop.REQUIREMENTS, desktop.ROOT / "gui/requirements.txt")
         with mock.patch.object(sys, "prefix", str(prefix)), mock.patch.object(desktop.sys, "version_info", (3, 12)), \
                 mock.patch.object(desktop.subprocess, "run") as run, \
                 mock.patch.object(desktop.subprocess, "call", return_value=0) as launch:
             os.environ["DISPLAY"] = ":0"
             run.side_effect = subprocess.CalledProcessError(1, ["pip"])
             with self.assertRaises(subprocess.CalledProcessError):
-                desktop.launch(True)
+                desktop.launch()
             launch.assert_not_called()
-            with self.assertRaisesRegex(RuntimeError, "installer"):
-                desktop.launch(False)
+            self.assertFalse(stamp.exists())
             run.side_effect = None
-            self.assertEqual(desktop.launch(True), 0)
+            self.assertEqual(desktop.launch(), 0)
             self.assertIn(str(desktop.REQUIREMENTS), run.call_args_list[1].args[0])
             self.assertEqual(launch.call_args.kwargs["cwd"], desktop.ROOT)
             self.assertEqual(launch.call_args.kwargs["env"]["PFF_MANAGED"], "1")
+            signature = hashlib.sha256(desktop.REQUIREMENTS.read_bytes()).hexdigest()
+            self.assertEqual(stamp.read_text(), signature)
             run.reset_mock()
-            self.assertEqual(desktop.launch(False), 0)
+            self.assertEqual(desktop.launch(), 0)
             run.assert_not_called()
             self.assertEqual(launch.call_count, 2)
-            (prefix / ".requirements").write_text("old", encoding="ascii")
-            with self.assertRaisesRegex(RuntimeError, "update"):
-                desktop.launch(False)
+            stamp.write_text("old", encoding="ascii")
+            run.side_effect = [None, subprocess.CalledProcessError(1, ["pip", "check"])]
+            with self.assertRaises(subprocess.CalledProcessError):
+                desktop.launch()
+            self.assertFalse(stamp.exists())
+            self.assertEqual(launch.call_count, 2)
+            run.side_effect = None
+            self.assertEqual(desktop.launch(), 0)
+            self.assertEqual(stamp.read_text(), signature)
+            self.assertEqual(launch.call_count, 3)
 
     def test_never_install_into_the_system_python(self):
         with mock.patch.object(sys, "prefix", sys.base_prefix), mock.patch.object(subprocess, "run") as run:
             with self.assertRaises(RuntimeError):
-                desktop.launch(True)
+                desktop.launch()
             run.assert_not_called()
 
     def test_solver_project_tracks_dependency_changes_not_version_bumps(self):

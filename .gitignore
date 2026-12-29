@@ -8,7 +8,12 @@ __pycache__/
 *.pyo
 *.pyd
 
-gui/__pycache__/
+/.ruff_cache/
+/.pytest_cache/
+/.venv/
+/Manifest.toml
+
+gui/.gui_cache_pref.json
 gui/gui_results/
 results_*/
 
@@ -19,5 +24,4 @@ new
 install.md
 README_latest.md
 
-/.venv/
 /docs/assets/workbench-demo.mp4

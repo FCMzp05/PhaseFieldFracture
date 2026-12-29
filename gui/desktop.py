@@ -18,7 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT / "Project.toml"
-REQUIREMENTS = ROOT / "requirements-gui.txt"
+REQUIREMENTS = ROOT / "gui/requirements.txt"
 JULIA_VERSION = "1.12.7"
 # Archive paths and SHA-256 from https://julialang-s3.julialang.org/bin/versions.json.
 JULIA_ARCHIVES = {
@@ -184,30 +184,33 @@ def setup_solver():
     print("Julia is ready.", flush=True)
 
 
-def launch(install):
+def launch():
     if sys.version_info[:2] != (3, 12) or sys.maxsize <= 2**32:
         raise RuntimeError("Use a 64-bit Python 3.12 environment.")
     if sys.prefix == sys.base_prefix or not (home() / "gui-312").samefile(sys.prefix):
-        raise RuntimeError("Use the Install or Start script in the repository root.")
+        raise RuntimeError("Open the script for your platform in the launch folder.")
     python = [sys.executable, "-I", "-X", "utf8"]
     stamp = home() / "gui-312" / ".requirements"
-    signature = hashlib.sha256(REQUIREMENTS.read_bytes()).hexdigest()
-    if install:
-        print("[2/3] Installing desktop dependencies…", flush=True)
+    signature = hashlib.sha256(REQUIREMENTS.read_bytes()).hexdigest().encode("ascii")
+    previous = stamp.read_bytes() if stamp.is_file() else None
+    if previous != signature:
+        if previous is not None:
+            print("Desktop requirements changed. Updating the workbench environment…", flush=True)
+            stamp.unlink()
+        else:
+            print("Installing desktop dependencies…", flush=True)
         pip = [*python, "-m", "pip", "--isolated", "--disable-pip-version-check"]
         subprocess.run([*pip, "install", "--only-binary=:all:", "-r", str(REQUIREMENTS)], check=True)
         subprocess.run([*pip, "check"], check=True)
         subprocess.run([*python, "-c", "from PyQt5 import QtWidgets; import matplotlib, meshio, numpy"], check=True)
-        stamp.write_text(signature, encoding="ascii")
-        print("[3/3] Opening the workbench. Use Settings → Set up Julia before the first mesh.", flush=True)
-    elif not stamp.is_file() or stamp.read_text(encoding="ascii") != signature:
-        raise RuntimeError("The desktop environment needs an update. Run the installer once.")
+        stamp.write_bytes(signature)
+        print("Opening the workbench. Use Settings → Set up Julia before the first mesh.", flush=True)
     if sys.platform == "linux" and not any(os.environ.get(v) for v in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM")):
         raise RuntimeError("Open the workbench from a Linux desktop session with X11 or Wayland.")
     env = dict(os.environ, PFF_MANAGED="1")
     status = subprocess.call([*python, str(ROOT / "gui/gui_main.py")], cwd=ROOT, env=env)
     if status and sys.platform == "linux":
-        print("For a Qt platform error, run QT_DEBUG_PLUGINS=1 bash start-linux.sh and check the XCB libraries.",
+        print("For a Qt platform error, run QT_DEBUG_PLUGINS=1 bash launch/Linux.sh and check the XCB libraries.",
               file=sys.stderr)
     return status
 
@@ -216,13 +219,13 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["julia"]:
             setup_solver()
-        elif sys.argv[1:] in (["install"], ["start"]):
-            sys.exit(launch(sys.argv[1] == "install"))
+        elif len(sys.argv) == 1:
+            sys.exit(launch())
         else:
-            raise ValueError("Expected install, start or julia.")
+            raise ValueError("Use the launcher for your platform in the launch folder.")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError,
             tarfile.TarError, zipfile.BadZipFile) as exc:
         print(f"Setup failed: {exc}", file=sys.stderr)
         if sys.platform == "linux":
-            print("For Qt or xcb errors, check the Linux desktop libraries listed in README.md.", file=sys.stderr)
+            print("For Qt or xcb errors, see docs/installation.md.", file=sys.stderr)
         sys.exit(1)

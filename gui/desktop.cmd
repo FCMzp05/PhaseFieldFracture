@@ -4,17 +4,18 @@ if not defined PFF_HOME set "PFF_HOME=%LOCALAPPDATA%\PhaseFieldFracture"
 for %%I in ("%PFF_HOME%") do set "PFF_HOME=%%~fI"
 set "ENV_DIR=%PFF_HOME%\gui-312"
 set "PYTHON_EXE=%ENV_DIR%\Scripts\python.exe"
-if /i "%~1"=="start" goto launch
-echo [1/3] Checking Python 3.12...
 if /i not "%PROCESSOR_ARCHITECTURE%"=="AMD64" if /i not "%PROCESSOR_ARCHITEW6432%"=="AMD64" (
-    echo The Windows installer requires x64. See the manual setup in README.md.
+    echo The Windows launcher requires x64. See docs\installation.md.
     goto failed
 )
+if exist "%PYTHON_EXE%" if exist "%ENV_DIR%\.requirements" goto launch
+echo Checking Python 3.12...
 if not exist "%PYTHON_EXE%" goto system
 "%PYTHON_EXE%" -I -c "import sys, pip; sys.exit(sys.version_info[:2] != (3,12))" 2>nul
 if not errorlevel 1 goto launch
 
 :system
+if exist "%ENV_DIR%\.requirements" del /q "%ENV_DIR%\.requirements"
 set "CHECK=import sys, venv, ensurepip; sys.exit(sys.version_info[:2] != (3,12) or sys.maxsize <= 2**32)"
 py -0p 2>nul | findstr.exe /L "3.12" >nul
 if errorlevel 1 goto python
@@ -59,14 +60,14 @@ if errorlevel 1 goto failed
 
 :launch
 if not exist "%PYTHON_EXE%" (
-    echo Run Install-Windows.bat first.
+    echo Python setup did not finish.
     goto failed
 )
-"%PYTHON_EXE%" -I -X utf8 "%~dp0desktop.py" "%~1"
+"%PYTHON_EXE%" -I -X utf8 "%~dp0desktop.py"
 if errorlevel 1 goto failed
 exit /b 0
 
 :failed
-echo Review the error above and retry Install-Windows.bat. Manual setup is in README.md.
+echo Review the error above and retry launch\Windows.bat. See docs\installation.md.
 pause
 exit /b 1

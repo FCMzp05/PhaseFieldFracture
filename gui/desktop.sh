@@ -6,10 +6,10 @@ arch=$(uname -m)
 
 if [[ $system == Darwin ]]; then
     : "${PFF_HOME:=$HOME/Library/Application Support/PhaseFieldFracture}"
-    installer=Install-macOS.command
+    launcher=launch/macOS.command
 else
     : "${PFF_HOME:=${XDG_DATA_HOME:-$HOME/.local/share}/PhaseFieldFracture}"
-    installer=install-linux.sh
+    launcher=launch/Linux.sh
 fi
 export PFF_HOME
 envdir="$PFF_HOME/gui-312"
@@ -19,7 +19,7 @@ finish() {
     local status=$?
     if [[ -n $stage ]]; then rm -rf -- "$stage"; fi
     if (( status != 0 )); then
-        printf 'Review the error above and retry %s. Manual setup is in README.md.\n' "$installer" >&2
+        printf 'Review the error above and retry %s. See docs/installation.md.\n' "$launcher" >&2
         if [[ $system == Darwin && -t 0 ]]; then read -r -p 'Press Return to close.' || true; fi
     fi
     exit "$status"
@@ -73,15 +73,15 @@ prepare_python() {
 }
 
 [[ $PFF_HOME == /* ]] || { echo 'PFF_HOME must be an absolute path.' >&2; exit 1; }
-if [[ $1 == install ]]; then
-    echo '[1/3] Checking Python 3.12…'
+if [[ ! -x $python || ! -f $envdir/.requirements ]]; then
+    echo 'Checking Python 3.12…'
     if [[ $system == Linux ]] && { [[ $arch != x86_64 ]] || ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; }; then
-        echo 'The Linux installer targets x86-64 with glibc. Use a compatible desktop Python environment.' >&2
+        echo 'The Linux launcher targets x86-64 with glibc. Use a compatible desktop Python environment.' >&2
         exit 1
     fi
     if ! "$python" -I -c 'import sys, pip; sys.exit(sys.version_info[:2] != (3,12))' 2>/dev/null; then
+        rm -f -- "$envdir/.requirements"
         prepare_python
     fi
 fi
-[[ -x $python ]] || { echo "Run $installer first." >&2; exit 1; }
-"$python" -I -X utf8 "$here/desktop.py" "$1"
+"$python" -I -X utf8 "$here/desktop.py"

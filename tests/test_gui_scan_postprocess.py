@@ -23,7 +23,7 @@ class GuiScanPostprocessTests(unittest.TestCase):
 
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
-        self.temp_path = Path(self.tempdir.name)
+        self.temp_path = Path(self.tempdir.name).resolve()
         self.results_dir = self.temp_path / "gui_results"
         self.manifest_dir = self.results_dir / "manifests"
         self.runs_dir = self.results_dir / "runs"
