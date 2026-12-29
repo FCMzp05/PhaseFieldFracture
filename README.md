@@ -4,17 +4,17 @@
 
 <p align="center">
   <a href="https://doi.org/10.1016/j.advengsoft.2026.104222">DOI</a> ·
-  <a href="docs/installation.md#download">Download</a> ·
+  <a href="https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/PhaseFieldFracture-v2.0.0.zip">Download</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#citation">Citation</a>
 </p>
 
-**News · v2.0 preview** &nbsp; We’ve simplified setup and updated the desktop workbench.
+**News · [v2.0](https://github.com/FCMzp05/PhaseFieldFracture/releases/tag/v2.0.0) · 29 Dec 2026** &nbsp; We’ve simplified setup and updated the desktop workbench.
 
-[![Play the saved double-notch study in the desktop workbench](docs/assets/workbench-cover.png)](docs/assets/workbench-demo.mp4)
+[![Play the saved double-notch study in the desktop workbench](docs/assets/workbench-cover.png)](https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/workbench-demo.mp4)
 
-[Watch the 15-second demo](docs/assets/workbench-demo.mp4) of a saved double-notch study with 24 loading steps.
+[Watch the 15-second demo](https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/workbench-demo.mp4) of a saved double-notch study with 24 loading steps.
 
 ## Overview
 
@@ -26,7 +26,7 @@ At a displacement ratio of 0.70, the first saved step gives a reaction of 6.19 k
 
 ## Quick start
 
-Extract the source ZIP to a writable folder and keep the directory structure intact. Run **Install** once to set up Python and open the workbench. Use **Start** to reopen it.
+Extract the [source ZIP](https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/PhaseFieldFracture-v2.0.0.zip) to a writable folder and keep the directory structure intact. Run **Install** once to set up Python and open the workbench. Use **Start** to reopen it.
 
 | Platform | Install | Start |
 | :-- | :-- | :-- |

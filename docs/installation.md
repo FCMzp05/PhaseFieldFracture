@@ -4,7 +4,7 @@
 
 ## Download
 
-Extract the v2.0 preview ZIP to a folder where you can save files. Keep the launchers, [Julia project](../Project.toml), `gui/`, `visual/` and `BenchmarkCases_Organized/` together.
+Download the [v2.0 source ZIP](https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/PhaseFieldFracture-v2.0.0.zip) and extract it to a folder where you can save files. Keep the launchers, [Julia project](../Project.toml), `gui/`, `visual/` and `BenchmarkCases_Organized/` together.
 
 ## Desktop setup
 
