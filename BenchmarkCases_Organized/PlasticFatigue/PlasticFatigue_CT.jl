@@ -128,31 +128,7 @@ end
     α <= threshold ? 1.0 : (2threshold / (α + threshold))^2
 end
 
-# Gridap writes the returned states into the leading arguments of update_state!.
-# All state fields must refer to the very same quadrature points.
-function fatigue_state(dΩ)
-    points = get_cell_points(dΩ)
-    (;points, previous=CellState(0.0,points), increment=CellState(0.0,points),
-      accumulated=CellState(0.0,points), factor=CellState(1.0,points))
-end
-
-# Eqs. (28)–(31). Preload sets the reference without adding to the cycle range.
-function observe_fatigue!(history, instant; preload=false)
-    function observe(previous,increment,current)
-        change = preload ? 0.0 : max(current-previous,0.0)
-        return true, current, increment + change
-    end
-    update_state!(observe,history.previous,history.increment,instant)
-end
-
-function commit_cycle!(history, jump, threshold)
-    jump > 0 || throw(ArgumentError("Cycle jump must be positive"))
-    function commit(accumulated,increment,factor)
-        total = accumulated + jump * increment
-        return true, total, 0.0, fatigue_factor(total,threshold)
-    end
-    update_state!(commit,history.accumulated,history.increment,history.factor)
-end
+include(joinpath(@__DIR__, "..", "_plastic_fatigue.jl"))
 
 # Map scalar P1 DOF ids to physical points through the cell-local numbering.
 # The four fatigue problems impose no Dirichlet data on the phase field.
@@ -533,7 +509,7 @@ end
 
 function solve_displacement_step_picard(
     system, plastic_states::Vector{PlasticStateData}, t_val::Float64, U_u,
-    dΓ_upper, dΓ_lower, lengths, uh_prev, t_prev::Float64
+    unit_traction, uh_prev, t_prev::Float64
 )
     restore_states!(system.work, plastic_states)
     Δt = t_val - t_prev
@@ -541,15 +517,8 @@ function solve_displacement_step_picard(
     uh = uh_prev
     for substep in 1:n_substeps
         t_current = t_prev + Δt * substep / n_substeps
-        t_upper_func(x) = VectorValue(0.0, +t_current/lengths[1])
-        t_lower_func(x) = VectorValue(0.0, -t_current/lengths[2])
-        # Both pin restraints are homogeneous, only the tractions change.
-        traction(v) = ∫(t_upper_func ⋅ v) * dΓ_upper + ∫(t_lower_func ⋅ v) * dΓ_lower
-        load = assemble_vector(traction, system.assembler, system.V)
-        uh = picard_substep!(system, U_u, load, uh, 1e-3,
-                             "CT equilibrium failed at $t_current N/mm") do e, ps, d
-            return_mapping_chaboche!(e, ps, d)
-        end
+        uh = picard_substep!(return_mapping_chaboche!, system, U_u, unit_traction, uh,
+                             1e-3, "CT equilibrium failed at $t_current N/mm"; scale=t_current)
     end
     restore_states!(plastic_states, system.work)
     return uh
@@ -648,12 +617,16 @@ function run_simulation(;
     stop_crack_x > V_TIP_X || error("Target crack length must exceed the initial length")
     lengths = (sum(∫(1.0) * dΓ_upper),sum(∫(1.0) * dΓ_lower))
     all(>(0),lengths) || error("Missing CT pin boundary")
+    # Pin lengths and homogeneous supports are fixed for the whole run.
+    upper = VectorValue(0.0, 1.0 / lengths[1])
+    lower = VectorValue(0.0, -1.0 / lengths[2])
+    traction(v) = ∫(upper ⋅ v) * dΓ_upper + ∫(lower ⋅ v) * dΓ_lower
+    unit_traction = assemble_vector(traction, buffers.assembler, V_u)
     graph = crack_graph(Ω,V_s)
     root = notch_node(graph,V_TIP_X,V_TIP_Y)
     current_cycle = 0
     t_prev = 0.0
     loaded_damage = sh
-    drive = zeros(n_cells)
 
     snapshot = step_vtu() do base
         vm = [first(von_mises_eq_3d(elastic_stress_plane_strain(buffers.strain[i],plastic_states[i])...))
@@ -669,38 +642,38 @@ function run_simulation(;
             "falpha"=>ffield], nsubcells=4)
     end
 
+    system = picard_system(sh, buffers)
     while current_cycle < N_TOTAL
         actual_jump = next_cycle_jump(current_cycle, N_TOTAL, CYCLE_JUMP)
         loaded_damage = sh
-        system = picard_system(loaded_damage, buffers)
         for j in 0:length(levels)
             # Equilibrate the minimum load at current damage before measuring the range.
             t_val = j == 0 ? last(levels) : levels[j]
             uh = solve_displacement_step_picard(system,plastic_states,t_val,U_u,
-                dΓ_upper,dΓ_lower,lengths,uh,t_prev)
+                unit_traction,uh,t_prev)
             t_prev = t_val
             for i in 1:n_cells
                 ps = plastic_states[i]
                 e = system.strain[i] - ps.εp
                 ψI,ψII = spectral_parts(e,-ps.εp33)
-                drive[i] = ψI + ψII
+                drive = ψI + ψII
                 if beta_TQ != 0
-                    drive[i] += beta_TQ * plastic_strain_energy(ps.εp_eq)
+                    drive += beta_TQ * plastic_strain_energy(ps.εp_eq)
                 end
-                H[i] = max(H[i],drive[i])
+                observe_fatigue!(history,i,drive,j==0)
+                H[i] = max(H[i],drive)
                 HI[i] = max(HI[i],ψI)
                 HII[i] = max(HII[i],ψII)
             end
-            observe_fatigue!(history,(phase_field_degradation ∘ sh)*CellField(drive,Ω);preload=j==0)
         end
-        commit_cycle!(history,actual_jump,alpha_T)
+        commit_cycle!(history,loaded_damage,actual_jump,alpha_T)
         factor = project(history.factor)
         # Table 8 specifies a single toughness. Separate histories apply only to
         # custom data with distinct mode-I and mode-II fracture energies.
         driving = GcI == GcII ? H ./ GcI : HI ./ GcI .+ HII ./ GcII
         sh = solve_phase_field(loaded_damage,CellField(driving,Ω),factor,V_s,U_s,dΩ)
         current_cycle += actual_jump
-        ᾱ_max = maximum(maximum,evaluate(history.accumulated,history.points))
+        ᾱ_max = maximum(maximum,quadrature_samples(history.accumulated,history.points))
         max_α = maximum(ps.εp_eq for ps in plastic_states)
         s_max = maximum(get_free_dof_values(sh))
         f_min = fatigue_factor(ᾱ_max,alpha_T)
@@ -734,6 +707,9 @@ function run_simulation(;
         if x_tip >= stop_crack_x
             println("\n  Crack tip reached the stopping threshold.")
             break
+        end
+        if current_cycle < N_TOTAL && get_free_dof_values(sh) != get_free_dof_values(loaded_damage)
+            system = picard_system(sh, buffers)
         end
     end
 
