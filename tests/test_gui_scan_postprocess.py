@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -6,6 +7,9 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QImage
+from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
 import gui.gui_main as gui_main
@@ -47,13 +51,11 @@ class GuiScanPostprocessTests(unittest.TestCase):
         self.tempdir.cleanup()
 
     def _select_case(self, case_id: str):
-        case = gui_main.CASE_DEFINITIONS[case_id]
-        self.window.current_category = case.category_id
-        self.window._refresh_case_combo(case.category_id, preferred_case_id=case_id)
-        self.window.current_case = case_id
-        self.window._apply_case_params_to_inputs(case_id)
-        self.window._apply_case_state_to_ui()
-        self.window._set_idle_state()
+        if self.window.current_case == case_id:
+            self.window._apply_case_state_to_ui()
+            self.window._set_idle_state()
+        else:
+            self.window.navigator.setCurrentItem(self.window.case_items[case_id])
         self.app.processEvents()
 
     def _write_manifest(self, case_id: str, native_dir: Path, curve_csv_paths):
@@ -72,6 +74,108 @@ class GuiScanPostprocessTests(unittest.TestCase):
             curve_csv_paths=[str(path) for path in curve_csv_paths],
         )
         write_manifest(self.manifest_dir / f"{case_id}_latest.json", manifest)
+
+    def test_study_names_preserve_input_identifiers_and_precision(self):
+        w = self.window
+        w.show()
+        defaults = json.loads(gui_main.DEFAULT_PARAMS_PATH.read_text(encoding="utf-8"))
+        for case in gui_main.CASE_REGISTRY:
+            self._select_case(case.case_id)
+            expected = defaults["scan_defaults"].get(case.case_id, [])
+            baseline = w.collect_params()
+            for index in range(w.study_list.count()):
+                w.study_list.setCurrentRow(index)
+                self.assertEqual(w._collect_scan_cases(case), expected)
+                self.assertEqual(w.collect_params(), baseline)
+                self.assertNotIn(gui_main.study_key(expected[index]), w.study_list.currentItem().text())
+            geometry = w._geometry()
+            self.assertGreater(geometry.w, 0)
+            self.assertGreater(geometry.h, 0)
+            if case.case_id == "fang_flat_grooved_scan":
+                self.assertEqual(baseline["h_fine"], defaults["case_defaults"][case.case_id]["h_fine"])
+        self._select_case("double_notched_monotonic")
+        w.study_list.setCurrentRow(1)
+        case = w._current_case_def()
+        self.assertEqual(w.study_list.currentItem().text(), "Unequal biaxial")
+        self.assertEqual(w.study_list.currentItem().data(Qt.UserRole + 1), "0.70")
+        original = w._collect_scan_cases(case)
+        with mock.patch.object(gui_main.QInputDialog, "getText", return_value=("Test loading", True)):
+            w.rename_study_button.click()
+        self.assertEqual(w._collect_scan_cases(case), original)
+        field = w.study_fields["left_scale"][1]
+        field.selectAll()
+        QTest.keyClicks(field, "1e0")
+        self.assertEqual(w.study_list.currentItem().text(), "Test loading")
+        self.assertIn("Equal biaxial", w.study_description.text())
+        self.assertEqual(w._collect_scan_cases(case)[1]["left_scale"], 1.0)
+        self.assertEqual(w._collect_scan_cases(case)[1]["title"], original[1]["title"])
+        w.scan_add_button.click()
+        self.assertEqual(len({row["tag"] for row in w._collect_scan_cases(case)}), 3)
+        w.scan_remove_button.click()
+        w.scan_reset_button.click()
+        self.assertEqual(w._collect_scan_cases(case), original)
+
+    def test_study_results_match_saved_inputs_after_edits(self):
+        w = self.window
+        case_id = "offset_double_notch_fatigue"
+        self._select_case(case_id)
+        w.show()
+        case = w._current_case_def()
+        rows = w._collect_scan_cases(case)
+        runtime = self.temp_path / "runtime.json"
+        runtime.write_text(json.dumps({"params": w.collect_params(), "scan_cases": rows}), encoding="utf-8")
+        paths = []
+        for row in rows:
+            path = self.temp_path / row["label"] / "damage_final.png"
+            path.parent.mkdir()
+            image = QImage(24, 24, QImage.Format_RGB32)
+            image.fill(Qt.white)
+            self.assertTrue(image.save(str(path)))
+            paths.append(str(path))
+        manifest = RunManifest(case.category_id, case_id, "mock", "completed", case.backend_mode,
+                               case.curve_kind, "preview", "", "", str(runtime), str(self.temp_path),
+                               damage_paths=paths)
+        w._apply_manifest_to_state(case_id, self.temp_path / "manifest.json", manifest)
+        w._current_state()["mesh_ready"] = True
+        w._apply_case_state_to_ui()
+        w._set_idle_state()
+        w.study_list.setCurrentRow(1)
+        w.tabs.setCurrentIndex(w.compute_tab_index)
+        self.assertEqual(str(w.compute_mesh._image_version[0]), paths[1])
+        edit = w.study_fields["y_left_mm"][1]
+        edit.selectAll()
+        QTest.keyClicks(edit, "28")
+        self.assertEqual(w.study_list.currentItem().text(), "5 mm offset")
+        self.assertFalse(w.run_button.isEnabled())
+        self.assertIsNone(w.compute_mesh._image_version)
+        w.tabs.setCurrentIndex(w.post_tab_index)
+        w.postprocess_view_combo.setCurrentIndex(w.postprocess_view_combo.findData("Damage"))
+        self.assertEqual(w.post_study.currentText(), "4 mm offset")
+        self.assertIn("changed", w.results_notice.text())
+        self.assertEqual(w.history_combo.currentData(), paths[1])
+        w.post_study.setCurrentIndex(2)
+        self.assertEqual(w.study_list.currentRow(), 2)
+        self.assertEqual(w.post_study.currentText(), "8 mm offset")
+        self.assertEqual(w.history_combo.currentData(), paths[2])
+        self.assertEqual(w.history_combo.count(), 1)
+
+    def test_annotation_mode_and_real_frame_labels(self):
+        w = self.window
+        w.show()
+        for action in w.annotations.actions():
+            action.trigger()
+            self.assertTrue(all(v.image_label.annotation_mode == action.text() for v in w._viewers))
+        for filename, expected in (
+            ("damage_N000050.png", "Damage at cycle 50"),
+            ("result_d090_step000017.vtu", "Damage at step 17"),
+            ("damage_final.png", "Final result"),
+            ("cycle_0002.vtu", "Damage at cycle 2"),
+        ):
+            self.assertEqual(gui_main.frame_description("Damage", Path(filename)), expected)
+        viewer = w.mesh_preview_label
+        viewer.set_image(None, "No image")
+        w._sync_view_actions()
+        self.assertFalse(w.annotations.isEnabled())
 
     def test_fang_manifest_collects_summary_and_force_displacement_csvs(self):
         native_dir = self.temp_path / "fang_native"
@@ -129,25 +233,25 @@ class GuiScanPostprocessTests(unittest.TestCase):
         self._select_case(case_id)
 
         view_names = [self.window.postprocess_view_combo.itemText(index) for index in range(self.window.postprocess_view_combo.count())]
-        self.assertEqual(view_names, ["Mesh", "Damage", "Summary Table", "Comparison Curve", "Results Summary"])
+        self.assertEqual(view_names, ["Finite element mesh", "Damage", "Study summary", "Compare curves", "Result figures"])
 
         self.window.tabs.setTabEnabled(self.window.post_tab_index, True)
         self.window.tabs.setCurrentIndex(self.window.post_tab_index)
-        self.window.postprocess_view_combo.setCurrentText("Summary Table")
+        self.window.postprocess_view_combo.setCurrentText("Study summary")
         self.app.processEvents()
         self.assertEqual(self.window.postprocess_table.columnCount(), 7)
         self.assertEqual(self.window.postprocess_table.rowCount(), 2)
-        self.assertEqual(self.window.postprocess_table.horizontalHeaderItem(0).text(), "label")
+        self.assertEqual(self.window.postprocess_table.horizontalHeaderItem(0).text(), "Study")
         self.assertEqual(self.window.postprocess_table.item(1, 5).text(), "6.50")
 
-        self.window.postprocess_view_combo.setCurrentText("Comparison Curve")
+        self.window.postprocess_view_combo.setCurrentText("Compare curves")
         self.app.processEvents()
         lines = self.window.postprocess_curve_canvas.axes.lines
         self.assertEqual(len(lines), 2)
-        self.assertEqual([line.get_label() for line in lines], ["H01E", "H02E"])
+        self.assertEqual([line.get_label() for line in lines], ["H/E = 0.10", "H/E = 0.20"])
         self.assertEqual(list(lines[0].get_xdata()), [0.0, 0.1, 0.2])
         self.assertEqual(list(lines[1].get_ydata()), [0.0, 2.5, 6.5])
-        self.assertIn("2 Series [H01E, H02E]", self.window.postprocess_detail_label.text())
+        self.assertEqual("2 curves", self.window.postprocess_detail_label.text())
 
 
 if __name__ == "__main__":

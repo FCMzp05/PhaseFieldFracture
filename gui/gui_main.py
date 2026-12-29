@@ -18,6 +18,7 @@ import matplotlib as mpl
 from PyQt5.QtCore import (
     QEasingCurve,
     QEvent,
+    QElapsedTimer,
     QFile,
     QDir,
     QPointF,
@@ -30,22 +31,24 @@ from PyQt5.QtCore import (
     pyqtSignal,
 )
 from PyQt5.QtGui import (
-    QColor, QFontDatabase, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
+    QColor, QCursor, QFontDatabase, QImage, QImageReader, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform,
 )
 from PyQt5.QtWidgets import (
     QAction,
     QApplication,
     QComboBox,
     QFileDialog,
-    QGridLayout,
     QButtonGroup,
-    QSplitter,
     QStyle,
     QStyledItemDelegate,
     QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QInputDialog,
+    QActionGroup,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -80,6 +83,7 @@ if str(REPO_ROOT) not in sys.path:
 from visual import export_visuals
 from visual.gui_case_exporters import (
     _compute_protocol_von_mises,
+    _merged_points_and_cells,
     _triangulation,
     read_csv_table_cached,
     read_mesh_cached,
@@ -141,7 +145,6 @@ SERIF_FONT_FAMILY_CANDIDATES = (
     "Liberation Serif",
     "DejaVu Serif",
 )
-APP_FONT_FAMILY = PREFERRED_SERIF_FONT_FAMILY
 APP_FONT_SIZE = 13
 PLOT_FONT_SIZE = 16
 ANIMATION_TOAST_STAY_MS = 2200
@@ -163,44 +166,110 @@ TOP_LEVEL_RESULT_PATTERNS = (
     "snap*.png",
 )
 CASE_HEADER_SUMMARIES = {
-    "sent_tension": "Single-edge notched tension benchmark for elastic phase-field fracture under monotonic tensile loading.",
-    "sens_shear": "Single-edge notched shear benchmark for elastic phase-field fracture under in-plane shear loading.",
-    "tpb_fatigue": "Three-point bending fatigue benchmark for phase-field crack initiation and growth under cyclic loading.",
-    "offset_double_notch_fatigue": "Offset double-notch fatigue benchmark for competing crack-path evolution under cyclic loading.",
-    "fang_flat_grooved_scan": "Flat grooved scan benchmark for elasto-plastic phase-field fracture with geometry-parameter comparison.",
-    "double_notched_monotonic": "Double-notched monotonic benchmark for elasto-plastic fracture response and crack-path competition.",
-    "sent_elasto_plastic_fatigue": "Single-edge notched tension fatigue benchmark for elasto-plastic phase-field crack-growth assessment.",
-    "ct_elasto_plastic_fatigue": "Compact tension fatigue benchmark for elasto-plastic phase-field crack-growth assessment.",
+    "sent_tension": "Single-edge notched tension (SENT) under monotonic tensile loading.",
+    "sens_shear": "Single-edge notched shear (SENS) under monotonic shear loading.",
+    "tpb_fatigue": "Three-point bending (TPB) under cyclic loading.",
+    "offset_double_notch_fatigue": "Offset double notch under cyclic tension.",
+    "fang_flat_grooved_scan": "Flat grooved specimen with varying hardening modulus.",
+    "double_notched_monotonic": "Double-notched specimen under monotonic biaxial loading.",
+    "sent_elasto_plastic_fatigue": "Single-edge notched tension (SENT) under elastoplastic cyclic loading.",
+    "ct_elasto_plastic_fatigue": "Compact tension (CT) under elastoplastic cyclic loading.",
 }
 FIELD_PRESENTATION = {
-    "W": ("Width W", "mm"), "H": ("Height H", "mm"), "a0": ("Pre-crack a₀", "mm"),
+    "W": ("Width", "mm"), "H": ("Height", "mm"), "a0": ("Crack length", "mm"),
     "h_fine": ("Fine size", "mm"), "h_coarse": ("Coarse size", "mm"),
-    "hfc": ("Notch tip size", "mm"), "hf": ("Refined size", "mm"), "h": ("Far-field size", "mm"),
-    "h_band": ("Band size", "mm"), "BAND_MARGIN_Y": ("Band margin", "mm"),
-    "E": ("Young’s modulus E", "MPa"), "E_mat": ("Young’s modulus E", "GPa"),
-    "nu": ("Poisson ratio ν", ""), "nu_mat": ("Poisson ratio ν", ""),
-    "sigma_y0": ("Yield stress σ<sub>y0</sub>", "MPa"),
-    "H_hard": ("Hardening H", "MPa"), "n": ("Exponent n", ""),
-    "Q_inf": ("Saturation Q<sub>∞</sub>", "MPa"), "b": ("Voce rate b", ""),
-    "C": ("Backstress C", "MPa"), "gamma": ("Recovery γ", ""),
-    "Gc": ("Toughness G<sub>c</sub>", "N/mm"), "GcI": ("Mode I G<sub>cI</sub>", "N/mm"),
-    "GcII": ("Mode II G<sub>cII</sub>", "N/mm"),
-    "l0": ("Length scale ℓ₀", "mm"), "ls": ("Length scale ℓ<sub>s</sub>", "mm"),
-    "lc": ("Length scale ℓ<sub>c</sub>", "mm"), "eta_k": ("Residual stiffness η<sub>k</sub>", ""),
-    "alpha_T": ("Threshold α<sub>T</sub>", "MPa"), "eta_plastic": ("Plastic weight β", ""),
-    "N_steps_coarse": ("Coarse steps", ""), "du_coarse": ("Coarse Δu", "mm"),
+    "hfc": ("Tip size", "mm"), "hf": ("Refined size", "mm"), "h": ("Far-field size", "mm"),
+    "h_band": ("Band size", "mm"), "BAND_MARGIN_Y": ("Refinement margin", "mm"),
+    "E": ("Young’s modulus", "MPa"), "E_mat": ("Young’s modulus", "GPa"),
+    "nu": ("Poisson’s ratio", ""), "nu_mat": ("Poisson’s ratio", ""),
+    "sigma_y0": ("Yield stress", "MPa"), "H_hard": ("Hardening modulus", "MPa"),
+    "n": ("Hardening exponent", ""), "Q_inf": ("Saturation stress", "MPa"),
+    "b": ("Voce rate", ""), "C": ("Kinematic modulus", "MPa"), "gamma": ("Dynamic recovery", ""),
+    "Gc": ("Fracture energy", "N/mm"), "GcI": ("Mode I energy", "N/mm"),
+    "GcII": ("Mode II energy", "N/mm"),
+    "l0": ("Length scale", "mm"), "ls": ("Length scale", "mm"), "lc": ("Length scale", "mm"),
+    "eta_k": ("Residual stiffness", ""), "alpha_T": ("Fatigue threshold", "MPa"),
+    "eta_plastic": ("Plastic weight", ""),
+    "N_steps_coarse": ("Initial steps", ""), "du_coarse": ("Initial Δu", "mm"),
     "du_fine": ("Fine Δu", "mm"), "du_shear": ("Shear Δu", "mm"),
-    "u_end": ("End displacement", "mm"), "U_MAX": ("Peak displacement", "mm"),
+    "u_end": ("Final displacement", "mm"), "U_MAX": ("Peak displacement", "mm"),
     "u_total": ("Total displacement", "mm"), "u_max": ("Peak displacement", "mm"),
-    "F_MAX_3D": ("Peak force per pin", "N"),
-    "R_RATIO": ("Load ratio R", ""), "R_load": ("Load ratio R", ""), "R_LOAD": ("Load ratio R", ""),
-    "snapshot_every": ("Snapshot every", "steps"),
-    "N_CYCLES": ("Cycles", ""), "MAX_CYCLES": ("Max cycles", ""),
-    "N_CYCLES_TOTAL": ("Total cycles", ""), "N_STEPS": ("Load steps", ""),
-    "N_STEPS_PER_CYCLE": ("Steps per cycle", ""), "CYCLE_JUMP": ("Cycle jump ΔN", ""),
-    "SAVE_CYCLE_INTERVAL": ("Save every", "cycles"), "SAVE_PNG_EVERY": ("Save PNG every", "cycles"),
-    "ENABLE_PNG": ("PNG output", ""),
+    "F_MAX_3D": ("Peak pin force", "N"),
+    "R_RATIO": ("Load ratio", ""), "R_load": ("Load ratio", ""), "R_LOAD": ("Load ratio", ""),
+    "snapshot_every": ("Save every", "steps"), "N_CYCLES": ("Cycles", ""),
+    "MAX_CYCLES": ("Cycle limit", ""), "N_CYCLES_TOTAL": ("Total cycles", ""),
+    "N_STEPS": ("Load steps", ""), "N_STEPS_PER_CYCLE": ("Steps per cycle", ""),
+    "CYCLE_JUMP": ("Cycles per jump", ""), "SAVE_CYCLE_INTERVAL": ("Save every", "cycles"),
+    "SAVE_PNG_EVERY": ("Save images every", "cycles"), "ENABLE_PNG": ("Save images", ""),
 }
+FIELD_DEFINITIONS = {
+    "W": "Specimen width W", "H": "Specimen height H", "a0": "Initial crack length a₀ from the left edge",
+    "hfc": "Crack-tip element size", "hf": "Refined element size", "h": "Far-field element size",
+    "h_band": "Element size in the refinement band", "BAND_MARGIN_Y": "Vertical margin of the refinement band",
+    "h_fine": "Fine element size", "h_coarse": "Coarse element size",
+    "E": "Young’s modulus E", "E_mat": "Young’s modulus E", "nu": "Poisson’s ratio ν", "nu_mat": "Poisson’s ratio ν",
+    "sigma_y0": "Initial yield stress σᵧ₀", "H_hard": "Linear hardening modulus H", "n": "Hardening exponent n",
+    "Q_inf": "Voce saturation hardening Q∞", "b": "Voce hardening rate b",
+    "C": "Kinematic hardening modulus C", "gamma": "Dynamic recovery coefficient γ",
+    "Gc": "Critical energy release rate G_c", "GcI": "Mode I critical energy release rate G_cI",
+    "GcII": "Mode II critical energy release rate G_cII", "l0": "Phase-field length scale ℓ₀",
+    "ls": "Phase-field length scale ℓ_s", "lc": "Phase-field length scale ℓ_c",
+    "eta_k": "Residual stiffness factor η", "alpha_T": "Fatigue threshold α_T",
+    "eta_plastic": "Plastic energy weight β", "N_steps_coarse": "Number of initial loading steps",
+    "du_coarse": "Initial displacement increment", "du_fine": "Refined displacement increment",
+    "du_shear": "Shear displacement increment", "u_end": "Final prescribed displacement",
+    "U_MAX": "Maximum displacement", "u_total": "Total applied displacement", "u_max": "Maximum displacement",
+    "F_MAX_3D": "Maximum resultant force on one pin before division by thickness",
+    "snapshot_every": "Snapshot interval", "SAVE_PNG_EVERY": "Image output interval",
+    "SAVE_CYCLE_INTERVAL": "Cycle output interval", "ENABLE_PNG": "Enable PNG output (true or false)",
+    "CYCLE_JUMP": "Maximum number of cycles advanced in one jump",
+}
+STUDY_FIELDS = {
+    "bl_radius_mm": ("Lower-left radius", "mm", "Radius of the lower-left notch"),
+    "tr_radius_mm": ("Upper-right radius", "mm", "Radius of the upper-right notch"),
+    "u_total_mm": ("Top displacement", "mm", "Vertical displacement amplitude at the top edge"),
+    "left_scale": ("Displacement ratio", "", "Left-edge horizontal displacement amplitude divided by the top-edge vertical amplitude"),
+    "h_ratio": ("Hardening ratio", "", "Hardening modulus divided by Young’s modulus (H/E)"),
+    "y_left_mm": ("Left notch height", "mm", "Left notch centre measured from the bottom edge"),
+    "y_right_mm": ("Right notch height", "mm", "Right notch centre measured from the bottom edge"),
+}
+STUDY_GEOMETRY = {"bl_radius_mm", "tr_radius_mm", "y_left_mm", "y_right_mm"}
+
+
+def study_key(row):
+    return row.get("tag") or row.get("label", "")
+
+
+def precise_number(value, decimals=0):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError
+    text = f"{number:.{decimals}f}"
+    return text if float(text) == number else repr(number)
+
+
+def study_description(row):
+    try:
+        if "left_scale" in row:
+            ratio = precise_number(row["left_scale"], 2)
+            return ("Equal biaxial" if float(ratio) == 1 else "Unequal biaxial"), ratio
+        if "h_ratio" in row:
+            return "H/E = " + precise_number(row["h_ratio"], 2), ""
+        if "y_left_mm" in row and "y_right_mm" in row:
+            delta = abs(float(row["y_left_mm"]) - float(row["y_right_mm"]))
+            return ("Aligned" if delta == 0 else f"{delta:.10g} mm offset"), ""
+    except (TypeError, ValueError):
+        return "Check study values", ""
+    return "Saved study", ""
+
+
+def same_study(a, b, keys=STUDY_FIELDS):
+    try:
+        return bool(a and b and study_key(a) == study_key(b)
+                    and all(float(a[key]) == float(b[key]) for key in keys if key in a or key in b))
+    except (KeyError, ValueError, TypeError):
+        return False
+
 
 mpl.rcParams.update(
     {
@@ -218,15 +287,6 @@ mpl.rcParams.update(
 )
 
 
-def resolve_qt_serif_font_family() -> str:
-    available_families = {family.casefold(): family for family in QFontDatabase().families()}
-    for family in SERIF_FONT_FAMILY_CANDIDATES:
-        matched_family = available_families.get(family.casefold())
-        if matched_family is not None:
-            return matched_family
-    return APP_FONT_FAMILY
-
-
 def mesh_file_name(protocol_case_name: str) -> str:
     return f"mesh_{protocol_case_name}.msh"
 
@@ -237,10 +297,6 @@ def mesh_png_name(protocol_case_name: str) -> str:
 
 def curve_csv_name(protocol_case_name: str) -> str:
     return f"F_u_curve_{protocol_case_name}.csv"
-
-
-def curve_png_name(protocol_case_name: str) -> str:
-    return f"F_u_curve_{protocol_case_name}.png"
 
 
 def damage_final_name(protocol_case_name: str) -> str:
@@ -297,11 +353,6 @@ def first_existing(*paths: Path) -> Path | None:
     return None
 
 
-def extract_numeric_suffix(path_like: str | Path) -> int | None:
-    match = re.search(r"(\d+)(?=\.[^.]+$)", Path(path_like).name)
-    return int(match.group(1)) if match else None
-
-
 def load_runtime_param_map(runtime_params_path: Path | None) -> dict[str, object]:
     if runtime_params_path is None or not runtime_params_path.exists():
         return {}
@@ -314,24 +365,33 @@ def load_runtime_param_map(runtime_params_path: Path | None) -> dict[str, object
     return dict(payload) if isinstance(payload, dict) else {}
 
 
-def sorted_existing(paths):
-    return [path for path in sorted(paths) if path.exists()]
-
-
 def is_visual_export_view(view_name: str | None) -> bool:
     return (view_name or "") == "Visual Export"
 
 
 def postprocess_view_display_name(case, view_name: str) -> str:
     if view_name == "Curve":
-        if case.curve_kind == "force_displacement":
-            return "Force-Displacement Curve"
-        if case.curve_kind == "crack_growth":
-            return "Crack Growth Curve"
-        return "Curve"
-    if view_name == "Visual Export":
-        return "Results Summary"
-    return view_name
+        return "Force–displacement" if case.curve_kind == "force_displacement" else "Crack growth"
+    return {"Mesh": "Finite element mesh", "Von Mises": "Equivalent stress",
+            "Visual Export": "Result figures", "Comparison Curve": "Compare curves",
+            "Summary Table": "Study summary"}.get(view_name, view_name)
+
+
+def frame_description(view, path):
+    stem = path.stem
+    field = {"Von Mises": "Equivalent stress", "Damage": "Damage", "Displacement": "Displacement"}.get(view, view)
+    if re.search(r"(?:^|_)final(?:_|$)", stem, re.I):
+        return "Final result"
+    cycle = re.search(r"(?:^|_)(?:cycle|N)_?(\d+)(?:_|$)", stem, re.I)
+    if cycle:
+        return f"{field} at cycle {int(cycle[1])}"
+    step = (re.search(r"(?:^|_)step_?(\d+)(?:_|$)", stem, re.I)
+            or re.search(r"^(?:snap|u_mag|von_mises)_(?:SENT_|SENS_)?(\d+)$", stem, re.I))
+    if step:
+        return f"{field} at step {int(step[1])}"
+    if re.search(r"(?:^|_)onset(?:_|$)", stem, re.I):
+        return f"{field} at onset"
+    return field
 
 
 def active_conda_prefix() -> Path | None:
@@ -506,40 +566,49 @@ def draw_chevron(painter, x, y, expanded, color="#64646b"):
     painter.drawPolyline(QPolygonF([QPointF(x + dx, y + dy) for dx, dy in points]))
 
 
-class MenuButton(QToolButton):
+class StopButton(QPushButton):
+    def arm(self):
+        self._started = QElapsedTimer()
+        self._started.start()
+        self._pointer = QCursor.pos()
+
+    def mousePressEvent(self, event):
+        if (hasattr(self, "_started") and self._started.elapsed() < QApplication.doubleClickInterval()
+                and (event.globalPos() - self._pointer).manhattanLength() < QApplication.startDragDistance()):
+            event.ignore()
+            return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        event.ignore()
+
+
+class SettingsButton(QToolButton):
     def __init__(self):
         super().__init__()
+        self.setAccessibleName("Settings")
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setPopupMode(QToolButton.InstantPopup)
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        draw_chevron(QPainter(self), self.width() - 11, self.height() / 2, True)
-
-
-class PanelToggle(QToolButton):
-    def __init__(self, label, right=False):
-        super().__init__()
-        self.right = right
         self.setFixedSize(32, 30)
-        self.setCheckable(True)
-        self.setChecked(True)
-        self.setFocusPolicy(Qt.StrongFocus)
-        self.setObjectName("PanelToggle")
-        self.setAccessibleName(label)
-        self.setToolTip("Show or hide " + label.lower())
+        self.setPopupMode(QToolButton.InstantPopup)
 
     def paintEvent(self, event):
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QPen(QColor("#424246"), 1.3))
-        outline = QRectF(6.5, 7.5, 19, 15)
-        if self.isChecked():
-            painter.fillRect(QRectF(20 if self.right else 7, 8, 5, 14), QColor("#d4d4d9"))
-        painter.drawRoundedRect(outline, 3, 3)
-        x = 19.5 if self.right else 12.5
-        painter.drawLine(QPointF(x, 8), QPointF(x, 22))
+        painter.translate(self.width()/2, self.height()/2)
+        painter.setPen(QPen(QColor("#54545a"), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        outline = QPainterPath()
+        for i in range(8):
+            for step, radius in ((-2, 7), (-1.1, 7), (-.8, 9), (.8, 9), (1.1, 7)):
+                angle = (4 * i + step) * math.pi/16
+                point = QPointF(radius * math.cos(angle), radius * math.sin(angle))
+                if outline.isEmpty() and i == 0 and step == -2:
+                    outline.moveTo(point)
+                else:
+                    outline.lineTo(point)
+        outline.closeSubpath()
+        painter.drawPath(outline)
+        painter.drawEllipse(QPointF(), 3, 3)
 
 
 class DisclosureButton(QPushButton):
@@ -583,6 +652,17 @@ class PopupButton(QComboBox):
             event.ignore()
 
 
+class StudyDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        ratio = index.data(Qt.UserRole + 1)
+        if ratio:
+            painter.save()
+            painter.setPen(QColor("#0057ae" if option.state & QStyle.State_Selected else "#626267"))
+            painter.drawText(option.rect.adjusted(8, 0, -9, 0), Qt.AlignVCenter | Qt.AlignRight, ratio)
+            painter.restore()
+
+
 class CaseDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
         return QSize(0, 32 if index.parent().isValid() else 36)
@@ -595,17 +675,17 @@ class CaseDelegate(QStyledItemDelegate):
         focus = bool(option.state & QStyle.State_HasFocus)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(QPen(QColor("#0066cc"), 1.2) if focus else Qt.NoPen)
-        painter.setBrush(QColor("#d6e6fa") if selected else
+        painter.setBrush(QColor("#dcebfc") if selected else
                          QColor("#e1e2e6") if option.state & QStyle.State_MouseOver else Qt.NoBrush)
         painter.drawRoundedRect(QRectF(r.adjusted(6, 1, -6, -1)), 6, 6)
         font = option.font
         if group:
             font.setPixelSize(12)
             font.setBold(True)
-            draw_chevron(painter, r.left()+18, r.center().y()+4, self.parent().isExpanded(index))
+
         painter.setFont(font)
         painter.setPen(QColor("#5e5e65" if group else "#0057ae" if selected else "#1d1d1f"))
-        rect = r.adjusted(31, 6 if group else 0, -10, 0)
+        rect = r.adjusted(14 if group else 20, 6 if group else 0, -10, 0)
         text = painter.fontMetrics().elidedText(index.data(), Qt.ElideRight, rect.width())
         painter.drawText(rect, Qt.AlignVCenter | Qt.AlignLeft, text)
         painter.restore()
@@ -663,103 +743,358 @@ class CurveCanvas(FigureCanvas):
         ax.set_ylabel(self._y_label, fontsize=10)
         self.draw_idle()
 
-class SpecimenOutline(QWidget):
-    """Draw only the specimen outline before a real mesh is available."""
+class SpecimenGeometry:
+    """Undeformed dimensions in millimetres, in the same axes as the benchmark scripts."""
 
-    def __init__(self, window):
-        super().__init__()
-        self.workbench = window
-        self.setMinimumSize(220, 220)
-
-    def paintEvent(self, event):
-        case = self.workbench.current_case
-        state = self.workbench.case_states[case]
-        params = state["params"]
-        row = self.workbench._scan_row() if self is self.workbench.compute_outline else next(iter(state["scan_cases"]), {})
-        beam = case == "tpb_fatigue"
-        offset = case == "offset_double_notch_fatigue"
-        grooved = case == "fang_flat_grooved_scan"
-        double = case == "double_notched_monotonic"
-        compact = case == "ct_elasto_plastic_fatigue"
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(self.rect(), Qt.white)
-        try:
-            if compact:
-                w, h = 50., 48.
-            elif beam:
-                w, h = 8., 2.
-            elif grooved or offset:
-                w, h = 18., 50.
-            elif double:
-                w, h = 10., 10.
-            else:
-                w, h = float(params.get("W", 1)), float(params.get("H", 1))
-            a = float(params.get("a0", .5))
-            r1, r2 = float(row.get("bl_radius_mm", 2.5)), float(row.get("tr_radius_mm", 2))
-            yl, yr = float(row.get("y_left_mm", 25)), float(row.get("y_right_mm", 25))
-            if not all(0 < v < 1e9 for v in (w, h, a, r1, r2, yl, yr)) or a >= w:
-                raise ValueError
-        except (TypeError, ValueError):
-            p.drawText(self.rect(), Qt.AlignCenter, "Check the specimen dimensions.")
-            p.end()
-            return
-
-        scale = min((self.width() - 148) / w, (self.height() - 140) / h)
-        origin = QPointF((self.width() - scale*w) / 2 + 12, (self.height() + scale*h) / 2 - 16)
-
-        def point(x, y):
-            return origin + QPointF(x * scale, -y * scale)
-
-        def dimension(start, end, label):
-            p.save()
-            p.translate(start)
-            if start.x() == end.x():
-                p.rotate(-90)
-            length = max(abs(end.x()-start.x()), abs(end.y()-start.y()))
-            p.setPen(QPen(QColor("#98989d"), 1.0))
-            p.drawLine(QPointF(), QPointF(length, 0))
-            for x in (0., length):
-                p.drawLine(QPointF(x, -5), QPointF(x, 5))
-            p.setPen(QColor("#545458"))
-            p.drawText(QRectF(length/2-72, 5, 144, 24), Qt.AlignCenter, label)
-            p.restore()
-
-        body, cuts = QPainterPath(), QPainterPath()
-        body.addRect(QRectF(point(0,h), point(w,0)))
-        slits = []
-        if double:
-            cuts.addEllipse(point(0,0), r1*scale, r1*scale)
-            cuts.addEllipse(point(w,h), r2*scale, r2*scale)
-        elif grooved:
-            for center in (point(0,30), point(18,20)):
-                cuts.addEllipse(center, 2.5*scale, 2.5*scale)
-        elif beam:
-            cuts.addPolygon(QPolygonF([point(3.9,0), point(4,.4), point(4.1,0)]))
-        elif compact:
-            for y in (13,35):
-                cuts.addEllipse(point(8,y), 5*scale, 5*scale)
-            base = 14 - 1 / math.tan(math.radians(15))
-            cuts.addPolygon(QPolygonF([point(0,23), point(base,23), point(14,24), point(base,25), point(0,25)]))
-        elif offset:
-            slits = [(point(0,yl), point(2.5,yl)), (point(w,yr), point(15.5,yr))]
+    def __init__(self, case, params, row):
+        self.case = case
+        self.beam = case == "tpb_fatigue"
+        self.offset = case == "offset_double_notch_fatigue"
+        self.grooved = case == "fang_flat_grooved_scan"
+        self.double = case == "double_notched_monotonic"
+        self.compact = case == "ct_elasto_plastic_fatigue"
+        self.elastic = case in ("sent_tension", "sens_shear")
+        if self.compact:
+            self.w, self.h = 50., 48.
+        elif self.beam:
+            self.w, self.h = 8., 2.
+        elif self.grooved or self.offset:
+            self.w, self.h = 18., 50.
+        elif self.double:
+            self.w, self.h = 10., 10.
+        elif self.elastic:
+            self.w, self.h = float(params["W"]), float(params["H"])
         else:
-            slits = [(point(0,h/2), point(a,h/2))]
+            self.w, self.h = 1., 1.
+        w, h = self.w, self.h
+        if not all(math.isfinite(v) and v > 0 for v in (w, h)):
+            raise ValueError("Invalid specimen size")
+        body = QPainterPath()
+        body.addRect(0., 0., w, h)
+        cuts = QPainterPath()
+        self.features = []
 
-        p.setBrush(QColor("#f8f9fb"))
-        p.setPen(QPen(QColor("#525259"), 1.6))
-        p.drawPath(body.subtracted(cuts))
-        for start, end in slits:
-            p.setPen(QPen(QColor("#1d1d1f"), 2.6))
-            p.drawLine(start, end)
-        if len(slits) == 1:
-            start, end = slits[0]
-            shift = QPointF(0, min(32, scale*h*.15))
-            dimension(start + shift, end + shift, f"a₀ = {a:g} mm")
-        dx, dy = QPointF(-45,0), QPointF(0,30)
-        dimension(point(0,0)+dy, point(w,0)+dy, f"{w:g} mm")
-        dimension(point(0,0)+dx, point(0,h)+dx, f"{h:g} mm")
-        p.end()
+        def circle(x, y, r):
+            cuts.addEllipse(QPointF(x, y), r, r)
+
+        def polygon(*vertices):
+            cuts.addPolygon(QPolygonF([QPointF(*xy) for xy in vertices]))
+            cuts.closeSubpath()
+
+        if self.double:
+            self.r1, self.r2 = float(row["bl_radius_mm"]), float(row["tr_radius_mm"])
+            if not all(0 < r < w for r in (self.r1, self.r2)) or self.r1 + self.r2 >= math.hypot(w, h):
+                raise ValueError("Invalid notch radius")
+            circle(0, 0, self.r1)
+            circle(w, h, self.r2)
+            self.features = [(self.r1, 0), (0, self.r1), (w - self.r2, h), (w, h - self.r2)]
+        elif self.grooved:
+            circle(0, 30, 2.5)
+            circle(w, 20, 2.5)
+            self.features = [(2.5, 30), (15.5, 20)]
+        elif self.beam:
+            polygon((3.9, 0), (4, .4), (4.1, 0))
+            self.features = [(3.9, 0), (4, .4), (4.1, 0)]
+        elif self.compact:
+            for y in (13, 35):
+                circle(8, y, 5)
+            base = 14 - 1 / math.tan(math.radians(15))
+            polygon((0, 23), (base, 23), (14, 24), (base, 25), (0, 25))
+            self.features = [(14, 24), (13, 13), (13, 35)]
+        elif self.offset:
+            self.yl, self.yr = float(row["y_left_mm"]), float(row["y_right_mm"])
+            band = float(params["h_band"])
+            if not all(0 < band/2 < y < h - band/2 for y in (self.yl, self.yr)):
+                raise ValueError("Invalid notch height")
+            cuts.addRect(0., self.yl - band/2, 2.5, band)
+            cuts.addRect(w - 2.5, self.yr - band/2, 2.5, band)
+            self.features = [(2.5, self.yl), (w - 2.5, self.yr)]
+        else:
+            self.a = float(params["a0"]) if self.elastic else .5
+            gap = float(params["h_fine"])
+            if not 0 < self.a < w or not 0 < gap < h:
+                raise ValueError("Invalid crack dimensions")
+            tip = self.a if self.elastic else self.a - gap
+            polygon((0, (h-gap)/2), (tip, (h-gap)/2), (self.a, h/2),
+                    (tip, (h+gap)/2), (0, (h+gap)/2))
+            self.features = [(self.a, h/2)]
+        # Path subtraction flattens curves in drawing units. Work at sub-millimetre precision.
+        transform = QTransform.fromScale(1000., 1000.)
+        self.shape = transform.inverted()[0].map(transform.map(body).subtracted(transform.map(cuts)))
+
+    def matches(self, bounds, points):
+        import numpy as np
+
+        tol = max(self.w, self.h) * 1e-6
+        if not np.allclose(bounds, (0, 0, self.w, self.h), rtol=0, atol=tol):
+            return False
+        return all(np.any((np.abs(points[:, 0] - x) <= tol) & (np.abs(points[:, 1] - y) <= tol))
+                   for x, y in self.features)
+
+
+class SpatialReader(QThread):
+    """Rasterise the original triangles off the GUI thread, without resampling a screenshot."""
+
+    def __init__(self, key, geometry, parent):
+        super().__init__(parent)
+        self.key, self.geometry = key, geometry
+        self.image = QImage()
+        self.error = ""
+
+    def run(self):
+        try:
+            self._render()
+        except Exception as exc:
+            self.error = str(exc)
+
+    def _render(self):
+        import numpy as np
+        from matplotlib.backends.backend_agg import RendererAgg
+        from matplotlib.path import Path as PlotPath
+        from matplotlib.transforms import Affine2D
+
+        version, field, palette, limit, resolution, stress_unit = self.key
+        mesh = read_mesh_cached(version[0])
+        points = np.asarray(mesh.points[:, :2], dtype=float)
+        blocks = [(i, block.data[:, :3]) for i, block in enumerate(mesh.cells)
+                  if block.type in ("triangle", "triangle6")]
+        if not blocks or any(block.type in ("quad", "quad8", "quad9") for block in mesh.cells):
+            raise ValueError("No complete triangular surface")
+        cells = np.concatenate([part for _, part in blocks])
+        lo = points[np.unique(cells)]
+        x, y = lo.min(axis=0)
+        w, h = lo.max(axis=0) - (x, y)
+        if not all(np.isfinite([x, y, w, h])) or min(w, h) <= 0:
+            raise ValueError("Invalid spatial bounds")
+        self.bounds = tuple(map(float, (x, y, w, h)))
+        self.counts = (len(lo), len(cells))
+        self.has_stress = "sigmaeq" in mesh.point_data or "sigmaeq" in mesh.cell_data
+        self.data_range = None
+        self.matched = self.geometry is not None and self.geometry.matches(self.bounds, lo)
+        width, height = max(1, round(resolution*w/max(w, h))), max(1, round(resolution*h/max(w, h)))
+        transform = Affine2D().translate(-x, -y).scale(width/w, height/h)
+        raster = RendererAgg(width, height, 72)
+        pen = raster.new_gc()
+        self.legend = None
+        if field == "Mesh":
+            pen.set_foreground("#8795a5")
+            pen.set_linewidth(.7)
+            pen.set_alpha(.86)
+            pen.set_snap(False)
+            for start in range(0, len(cells), 2048):
+                if self.isInterruptionRequested():
+                    return
+                part = cells[start:start+2048]
+                vertices = points[part[:, [0, 1, 2, 0]]].reshape(-1, 2)
+                codes = np.tile(np.array([1, 2, 2, 79], dtype=np.uint8), len(part))
+                raster.draw_path(pen, PlotPath(vertices, codes), transform)
+        else:
+            key = {"Damage": "d", "Displacement": "uh", "Von Mises": "sigmaeq"}[field]
+            if key == "uh" and key not in mesh.point_data and key not in mesh.cell_data:
+                key = "u"
+            if key in mesh.point_data:
+                values = np.asarray(mesh.point_data[key], dtype=float)
+                nodal = True
+            elif key in mesh.cell_data:
+                values = np.concatenate([mesh.cell_data[key][i] for i, _ in blocks])
+                nodal = False
+            else:
+                raise ValueError(f"No {field.lower()} data")
+            if field == "Displacement":
+                values = np.linalg.norm(values[:, :2], axis=1)
+            values = values.reshape(-1)
+            if len(values) != (len(points) if nodal else len(cells)) or not np.isfinite(values).all():
+                raise ValueError("Incomplete field data")
+            self.data_range = float(values.min()), float(values.max())
+            if not limit:
+                limit = max(1.e-12, float(np.percentile(values, 98) if field == "Von Mises" else values.max()))
+            if palette == "jet":
+                # The nine control colours of the benchmark's ColorSchemes.jl :jet map.
+                cmap = mpl.colors.LinearSegmentedColormap.from_list("jet", [
+                    "#00007f", "#0000ff", "#007fff", "#00ffff", "#7fff7f",
+                    "#ffff00", "#ff7f00", "#ff0000", "#7f0000"], N=1024)
+            else:
+                cmap = mpl.colormaps[palette]
+            units = {"Damage": "d", "Displacement": "mm", "Von Mises": stress_unit}
+            stops = cmap(np.linspace(0, 1, 64), bytes=True)
+            self.legend = (units[field], limit, stops)
+            colors = cmap(mpl.colors.Normalize(0., limit)(values))
+            for start in range(0, len(cells), 8192):
+                if self.isInterruptionRequested():
+                    return
+                part = cells[start:start+8192]
+                rgba = colors[part] if nodal else np.repeat(colors[start:start+len(part), None, :], 3, axis=1)
+                raster.draw_gouraud_triangles(pen, points[part], rgba, transform)
+        pen.restore()
+        # Use the file's exterior edges even when a saved geometry differs from the current controls.
+        if field != "Mesh":
+            # Gridap can emit coincident nodes on neighbouring cells. Merge only for boundary detection.
+            points, cells, _ = _merged_points_and_cells(points, cells)
+        edges = np.vstack((cells[:, :2], cells[:, 1:], cells[:, [2, 0]]))
+        edges.sort(axis=1)
+        ids, counts = np.unique(edges[:, 0].astype(np.int64) * len(points) + edges[:, 1], return_counts=True)
+        boundary = ids[counts == 1]
+        self.outline = QPainterPath()
+        for (ax, ay), (bx, by) in zip(points[boundary // len(points)], points[boundary % len(points)]):
+            self.outline.moveTo(float(ax), float(ay))
+            self.outline.lineTo(float(bx), float(by))
+        self.image = QImage(raster.buffer_rgba(), width, height, 4 * width, QImage.Format_RGBA8888).copy()
+
+
+class SpatialDrawing:
+    def __init__(self, geometry, layer=None):
+        self.geometry = geometry
+        self.pixmap = None
+        self.legend = None
+        self.filtered = None
+        if layer:
+            self.pixmap, self.bounds, self.outline, self.legend, matched, self.counts, self.has_stress, self.data_range = layer
+            if not matched:
+                self.geometry = None
+        else:
+            self.bounds = (0., 0., geometry.w, geometry.h)
+            self.outline = geometry.shape
+
+    def plot_rect(self, width, height):
+        _, _, w, h = self.bounds
+        compact = width < 390 or height < 270
+        left = 52 if compact else 75
+        right = (78 if compact else 98) if self.legend else (26 if compact else 54)
+        top, bottom = (22, 49) if compact else (38, 70)
+        scale = min(max(8, width - left - right) / w, max(8, height - top - bottom) / h)
+        return QRectF((width+left-right-scale*w)/2, (height+top-bottom-scale*h)/2, scale*w, scale*h)
+
+    def paint(self, painter, widget):
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.fillRect(widget.rect(), Qt.white)
+        font = widget.font()
+        font.setPixelSize(12)
+        painter.setFont(font)
+        rect = self.plot_rect(widget.width(), widget.height())
+        x, y, w, h = self.bounds
+        scale = rect.width()/w
+        def point(px, py):
+            return QPointF(rect.left() + (px-x)*scale, rect.bottom() - (py-y)*scale)
+        if self.pixmap:
+            image = self.filtered or self.pixmap
+            painter.drawPixmap(rect, image, QRectF(image.rect()))
+        painter.save()
+        painter.translate(point(0, 0))
+        painter.scale(scale, -scale)
+        pen = QPen(QColor("#494a50"), 1.55)
+        pen.setCosmetic(True)
+        pen.setJoinStyle(Qt.RoundJoin)
+        pen.setCapStyle(Qt.RoundCap)
+        painter.setPen(pen)
+        if not self.pixmap:
+            painter.setBrush(QColor("#f8f9fb"))
+        painter.drawPath(self.outline)
+        painter.restore()
+        if self.legend:
+            self._legend(painter, rect, widget.width())
+        mode = widget.annotation_mode
+        if mode == "None" or rect.width() < 20 or rect.height() < 16:
+            return
+        ink = QColor("#525258")
+        guide = QPen(QColor("#a1a1a8"), 1.)
+        def text(pos, label, rotate=False):
+            painter.save()
+            painter.translate(pos)
+            if rotate:
+                painter.rotate(-90)
+            size = painter.fontMetrics().horizontalAdvance(label) + 6
+            box = QRectF(-size/2, -9, size, 18)
+            painter.fillRect(box, QColor(255, 255, 255, 240))
+            painter.setPen(ink)
+            painter.drawText(box, Qt.AlignCenter, label)
+            painter.restore()
+        def dimension(a, b, distance, label):
+            vertical = abs(a.x()-b.x()) < 1.e-6
+            shift = QPointF(distance, 0) if vertical else QPointF(0, distance)
+            side = 1 if distance > 0 else -1
+            tick = QPointF(4, 0) if vertical else QPointF(0, 4)
+            painter.setPen(guide)
+            for p in (a, b):
+                painter.drawLine(p+tick*side, p+shift+tick*side)
+            painter.drawLine(a+shift, b+shift)
+            pos = (a+b)*.5 + shift + tick * (side*3.5)
+            text(pos, label, vertical)
+        def leader(p, dest, label):
+            painter.setPen(guide)
+            painter.drawLine(p, dest)
+            painter.setBrush(ink)
+            painter.drawEllipse(p, 1.7, 1.7)
+            text(dest, label)
+
+        bl, br, tl = rect.bottomLeft(), rect.bottomRight(), rect.topLeft()
+        tight = widget.width() < 390 or widget.height() < 270
+        if mode == "Coordinates":
+            for i in range(3):
+                u = i/2
+                px, py = point(x + u*w, y), point(x, y + u*h)
+                painter.setPen(guide)
+                painter.drawLine(px, px+QPointF(0, 6))
+                painter.drawLine(py, py-QPointF(6, 0))
+                text(px+QPointF(0, 16), f"{x+u*w:.5g}")
+                text(py-QPointF(19, 0), f"{y+u*h:.5g}")
+            text((bl+br)*.5+QPointF(0, 35), "x (mm)")
+            text((bl+tl)*.5-QPointF(40, 0), "y (mm)", True)
+            return
+        g = self.geometry
+        detailed = widget.detailed and not tight
+        side = -24 if tight else -40
+        dimension(bl, br, 22 if tight else 26, f"{w:g} mm")
+        dimension(bl, tl, side, f"{h:g} mm")
+        if not g or tight:
+            return
+        if g.double:
+            for center, r, sign in ((bl, g.r1, 1), (rect.topRight(), g.r2, -1)):
+                p = center + QPointF(sign, -sign)*(r*scale/math.sqrt(2))
+                target = center + QPointF(30*sign, -14*sign)
+                if r*scale < 70:
+                    target = center + QPointF(40*sign, 13*sign)
+                leader(p, target, f"R{r:g} mm")
+        elif g.compact:
+            start = point(0, 24)
+            dimension(start, point(14, 24), 29, "14 mm")
+            p = point(8 + 5/math.sqrt(2), 35 + 5/math.sqrt(2))
+            leader(p, p + QPointF(45, -28), "Ø10 mm")
+            if detailed:
+                dimension(point(8, 13), point(8, 35), 96, "22 mm")
+        elif g.beam:
+            p = point(4, .4)
+            leader(p, p + QPointF(43, -17), "0.4 mm")
+            if detailed:
+                leader(point(4.1, 0), point(4.1, 0)+QPointF(70, 13), "0.2 mm wide")
+        elif g.offset or g.grooved:
+            yl, yr = (g.yl, g.yr) if g.offset else (30., 20.)
+            if g.offset or detailed:
+                dimension(bl, point(0, yl), -11, f"{yl:g} mm")
+                dimension(br, point(w, yr), 13, f"{yr:g} mm")
+            if g.grooved or detailed:
+                label = "R2.5 mm" if g.grooved else "2.5 mm"
+                leader(point(2.5, yl), point(0, yl) + QPointF(-88, -34), label)
+                if detailed and rect.right() + 112 < widget.width() - (80 if self.legend else 0):
+                    leader(point(w-2.5, yr), point(w, yr) + QPointF(72, -34), label)
+            if g.offset and detailed:
+                text((rect.topLeft()+rect.topRight())*.5 - QPointF(0, 16), f"{abs(yl-yr):g} mm offset")
+        else:
+            dimension(point(0, h/2), point(g.a, h/2), 27, f"{g.a:g} mm")
+
+    def _legend(self, painter, rect, width):
+        unit, maximum, stops = self.legend
+        height = min(240, max(44, rect.height() * .7))
+        bar = QRectF(max(rect.right()+16, width-78), rect.center().y()-height/2, 10, height)
+        gradient = QLinearGradient(bar.bottomLeft(), bar.topLeft())
+        for i, color in enumerate(stops):
+            gradient.setColorAt(i/(len(stops)-1), QColor(*map(int, color)))
+        painter.fillRect(bar, gradient)
+        painter.setPen(QColor("#525258"))
+        painter.drawText(QRectF(bar.left()-8, bar.top()-22, 40, 18), Qt.AlignCenter, unit)
+        for value in (0, .5, 1):
+            painter.drawText(QRectF(bar.right()+5, bar.bottom()-value*height-9, 64, 18),
+                             Qt.AlignLeft | Qt.AlignVCenter, f"{value * maximum:.3g}")
 
 
 
@@ -814,7 +1149,14 @@ class FrameReader(QThread):
 
 
 class PreviewImage(QLabel):
+    drawing = None
+    annotation_mode = "Dimensions"
+    detailed = False
+
     def paintEvent(self, event):
+        if self.drawing is not None:
+            self.drawing.paint(QPainter(self), self)
+            return
         pixmap = self.pixmap()
         if pixmap is None or pixmap.isNull() or pixmap.width() >= self.width() * self.devicePixelRatioF():
             super().paintEvent(event)
@@ -842,6 +1184,7 @@ class ImagePreviewWidget(QWidget):
         self._originals, self._scaled_pixmap_cache = caches or (PixmapCache(96 << 20), PixmapCache(64 << 20))
         self._image_version = None
         self._image_group = None
+        self.spatial_key = None
         self._loading = False
 
         layout = QVBoxLayout(self)
@@ -882,7 +1225,7 @@ class ImagePreviewWidget(QWidget):
         self._update_controls()
 
     def has_image(self) -> bool:
-        return not self._base_pixmap.isNull()
+        return not self._loading and (self.image_label.drawing is not None or not self._base_pixmap.isNull())
 
     def _install_zoom_shortcuts(self):
         shortcut_bindings = (
@@ -918,8 +1261,10 @@ class ImagePreviewWidget(QWidget):
         self._last_render_signature = None
         self._render_pending = False
         self._image_group = None
+        self.spatial_key = None
         self._loading = False
         self._image_version = None
+        self.image_label.drawing = None
         self.image_label.setPixmap(QPixmap())
         self.image_label.setText(placeholder_text)
         self.image_label.adjustSize()
@@ -927,9 +1272,26 @@ class ImagePreviewWidget(QWidget):
         self._update_controls()
 
     def show_loading(self, message):
+        self.spatial_key = None
+        self.image_label.drawing = None
         self._loading = True
         self._last_render_signature = None
         self.image_label.setText(message)
+        if self.image_label.width() < 180:
+            self.image_label.adjustSize()
+
+    def show_spatial(self, drawing, group, version=None):
+        if self._image_group != group:
+            self._fit_to_view = True
+            self._scale_factor = 1.0
+        self._image_group = group
+        self._image_version = version
+        self._base_pixmap = QPixmap()
+        self._loading = False
+        self.image_label.clear()
+        self.image_label.drawing = drawing
+        self._render_pixmap()
+        self.image_label.update()
 
     def set_image(self, image_path, placeholder_text, group=None):
         version = file_version(image_path) if image_path else None
@@ -947,10 +1309,12 @@ class ImagePreviewWidget(QWidget):
         self.show_pixmap(version, pixmap, group)
 
     def show_pixmap(self, version, pixmap, group):
-        if not self._loading and self._image_version == version and self._image_group == group:
+        self.spatial_key = None
+        if not self._loading and not self.image_label.drawing and self._image_version == version and self._image_group == group:
             return
         keep_view = group is not None and self._image_group == group and self._base_pixmap.size() == pixmap.size()
         self._loading = False
+        self.image_label.drawing = None
         self._image_version = version
         self._image_group = group
         self._base_pixmap = pixmap
@@ -977,7 +1341,13 @@ class ImagePreviewWidget(QWidget):
     def show_actual_size(self):
         if not self.has_image() or self._fixed_fit:
             return
-        self._set_manual_scale(1.0)
+        drawing = self.image_label.drawing
+        if drawing and drawing.pixmap:
+            size = self.scroll_area.maximumViewportSize()
+            width = drawing.plot_rect(size.width(), size.height()).width()
+            self._set_manual_scale(drawing.pixmap.width()/width)
+        else:
+            self._set_manual_scale(1.0)
 
     def zoom_in(self):
         if self._fixed_fit:
@@ -1015,6 +1385,8 @@ class ImagePreviewWidget(QWidget):
             return 1.0
         if not self._fit_to_view:
             return self._scale_factor
+        if self.image_label.drawing:
+            return 1.0
         view = self.scroll_area.maximumViewportSize()
         return min(max(1, view.width()-4) / self._base_pixmap.width(),
                    max(1, view.height()-4) / self._base_pixmap.height())
@@ -1023,6 +1395,24 @@ class ImagePreviewWidget(QWidget):
         if not self.has_image() or self._loading:
             return
         scale = self._current_scale_factor()
+        if self.image_label.drawing:
+            view = self.scroll_area.maximumViewportSize()
+            self.image_label.resize(max(160, round((view.width()-4)*scale)), max(140, round((view.height()-4)*scale)))
+            drawing = self.image_label.drawing
+            if drawing.pixmap:
+                rect = drawing.plot_rect(self.image_label.width(), self.image_label.height())
+                ratio = self.devicePixelRatioF()
+                width, height = max(1, round(rect.width()*ratio)), max(1, round(rect.height()*ratio))
+                drawing.filtered = None
+                if width < drawing.pixmap.width() and height < drawing.pixmap.height():
+                    key = (self.spatial_key[0], width, height, ratio)
+                    drawing.filtered = self._scaled_pixmap_cache.get(key)
+                    if drawing.filtered is None:
+                        drawing.filtered = drawing.pixmap.scaled(width, height, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                        self._scaled_pixmap_cache.put(key, drawing.filtered)
+            self.image_label.setCursor(Qt.ArrowCursor if self._fit_to_view else Qt.OpenHandCursor)
+            self._update_controls("Fit" if self._fit_to_view else f"{scale:.0%}")
+            return
         base = self._base_pixmap
         width, height = max(1, round(base.width()*scale)), max(1, round(base.height()*scale))
         ratio = self.devicePixelRatioF()
@@ -1096,7 +1486,7 @@ class ImagePreviewWidget(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self._fit_to_view and self.has_image():
+        if (self._fit_to_view or self.image_label.drawing) and self.has_image():
             self._schedule_render_pixmap()
 
     def showEvent(self, event):
@@ -1210,7 +1600,7 @@ class _JuliaWorker(QThread):
             self.mesh_count = f"\n{int(count):,} elements" if count.isdecimal() else ""
             self.status_update.emit("Mesh generated" + self.mesh_count)
         elif line == "MESH RENDERING":
-            self.status_update.emit(f"Rendering preview…{self.mesh_count}")
+            self.status_update.emit(f"Rendering mesh…{self.mesh_count}")
         elif line in ("DONE", "Mesh stage completed."):
             self.mesh_done = True
 
@@ -1218,7 +1608,7 @@ class _JuliaWorker(QThread):
         mesh = self.run_mode == "mesh"
         cmd = [JULIA_COMMAND, str(self.script_path), str(self.params_path)]
         if not mesh:
-            self.status_update.emit(f"Launching {self.script_path.name}…")
+            self.status_update.emit("Preparing simulation…")
         success = False
         message = ""
         try:
@@ -1258,7 +1648,7 @@ class _JuliaWorker(QThread):
                 message = "Julia exited before confirming the mesh preview."
             else:
                 success = True
-                message = "Mesh generated." if mesh else "Run completed."
+                message = "Mesh generated." if mesh else "Simulation complete"
                 if not mesh and not self._stop_requested:
                     self.progress_update.emit(100.0)
         except Exception as exc:
@@ -1310,7 +1700,7 @@ class ProtocolJuliaWorker(_JuliaWorker):
             self.von_mises_update.emit(line.split(" ", 1)[1])
             return
         if line.startswith("DONE"):
-            self.status_update.emit("Solver finished.")
+            self.status_update.emit("Simulation complete")
             if self.run_mode == "compute":
                 self.progress_update.emit(100.0)
             return
@@ -1634,11 +2024,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Phase-Field Fracture Workbench")
         screen = QApplication.primaryScreen()
-        if screen is not None:
-            area = screen.availableGeometry()
-            self.resize(min(1360, area.width() - 40), min(860, area.height() - 60))
-        else:
-            self.resize(1280, 800)
+        area = screen.availableGeometry().size() if screen else QSize(1360, 900)
+        width, height = min(1280, area.width() - 32), min(800, area.height() - 60)
+        self.setMinimumSize(min(1080, width), min(700, height))
+        self.resize(width, height)
 
         self.worker = None
         self.visual_export_workers: dict[tuple[str, str], VisualExportWorker] = {}
@@ -1656,9 +2045,8 @@ class MainWindow(QMainWindow):
         self.active_mesh_artifact_path = None
         self._syncing_inputs = False
         self._syncing_history = False
-        self._syncing_selection = False
         self._syncing_run_profile = False
-        self._syncing_scan_table = False
+        self._syncing_study = False
         self._syncing_postprocess_view = False
         self._syncing_postprocess_timeline = False
         self._history_model = None
@@ -1670,6 +2058,12 @@ class MainWindow(QMainWindow):
         self._prefetch_timer.setInterval(65)
         self._prefetch_timer.timeout.connect(self._prefetch_neighbor)
         self._image_caches = (PixmapCache(96 << 20), PixmapCache(64 << 20))
+        self._spatial_reader = None
+        self._spatial_queue = {}
+        self._layer_meta = OrderedDict()
+        self._available_stress = None
+        self.annotation_mode = "Dimensions"
+        self._viewers = []
         self._closing = False
         self._dirty_views = set()
         self._log_timer = QTimer(self)
@@ -1682,13 +2076,17 @@ class MainWindow(QMainWindow):
         self._toast_hide_timer = QTimer(self)
         self._toast_hide_timer.setSingleShot(True)
         self._toast_hide_timer.timeout.connect(self._hide_toast)
+        self._edit_timer = QTimer(self)
+        self._edit_timer.setSingleShot(True)
+        self._edit_timer.setInterval(120)
+        self._edit_timer.timeout.connect(self._sync_current_page)
         self._curve_refresh_timer = QTimer(self)
         self._curve_refresh_timer.setSingleShot(True)
         self._curve_refresh_timer.timeout.connect(self._flush_live_curve_refresh)
         self._postprocess_refresh_timer = QTimer(self)
         self._postprocess_refresh_timer.setSingleShot(True)
         self._postprocess_refresh_timer.timeout.connect(self._flush_postprocess_refresh)
-        self._pending_postprocess_refresh: dict[str, object] | None = None
+        self._pending_postprocess_refresh = None
         self._csv_xy_cache: dict[tuple[str, int, int, str, str], tuple[list[float], list[float]]] = {}
         self._compute_curve_collapsed = False
         self.keep_transient_results = load_transient_cache_preference()
@@ -1711,8 +2109,6 @@ class MainWindow(QMainWindow):
         self._apply_theme()
         self.toast_label = self._build_toast_label(self.centralWidget())
         self._sync_transient_cache_button()
-        self._sync_category_combo()
-        self._refresh_case_combo(self.current_category, preferred_case_id=self.current_case)
         self._apply_case_params_to_inputs(self.current_case)
         self._apply_case_state_to_ui()
         self._set_idle_state()
@@ -1760,7 +2156,7 @@ class MainWindow(QMainWindow):
         if isinstance(value, int):
             return str(value)
         if isinstance(value, float):
-            return format(value, ".15g")
+            return precise_number(value)
         return str(value)
 
     def _clone_default_scan_cases(self, case_id: str):
@@ -1772,15 +2168,6 @@ class MainWindow(QMainWindow):
     def _scan_columns_for_case(self, case_id: str):
         case = CASE_DEFINITIONS[case_id]
         return SCAN_EDITOR_SPECS.get(case.scan_editor_kind, ())
-
-    def _default_scan_row(self, case_id: str, row_index: int):
-        row = {}
-        for column_index, column in enumerate(self._scan_columns_for_case(case_id)):
-            if column.input_type == "str":
-                row[column.key] = f"case_{row_index + 1}" if column_index == 0 else ""
-            else:
-                row[column.key] = "0"
-        return row
 
     def _collect_scan_cases(self, case):
         return serialize_scan_cases(self.case_states[case.case_id]["scan_cases"], self._scan_columns_for_case(case.case_id))
@@ -1795,6 +2182,8 @@ class MainWindow(QMainWindow):
             "profile_values": {},
             "split": "amor",
             "scan_cases": self._clone_default_scan_cases(case_id),
+            "study_key": "", "study_aliases": {}, "saved_studies": {}, "saved_params": {},
+            "study_history": {},
             "mesh_ready": False,
             "mesh_artifact_path": None,
             "mesh_preview_path": None,
@@ -1811,7 +2200,7 @@ class MainWindow(QMainWindow):
             "visual_export_paths": {},
             "log_lines": deque(maxlen=500),
             "history_selection": {view_name: None for view_name in POSTPROCESS_VIEWS},
-            "history_index": {},
+            "history_index": {}, "frame_sources": {},
             "manifest_path": None,
             "manifest": None,
             "manifest_checked": False,
@@ -1822,9 +2211,6 @@ class MainWindow(QMainWindow):
 
     def _current_case_def(self):
         return CASE_DEFINITIONS[self.current_case]
-
-    def _active_case_def(self):
-        return CASE_DEFINITIONS[self.active_case_id or self.current_case]
 
     def _current_state(self):
         return self.case_states[self.current_case]
@@ -1863,35 +2249,22 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         header = QWidget()
-        header.setFixedHeight(54)
+        header.setFixedHeight(48)
         header.setObjectName("HeaderCard")
         top = QHBoxLayout(header)
-        top.setContentsMargins(12, 9, 12, 9)
+        top.setContentsMargins(16, 8, 16, 8)
         top.setSpacing(12)
 
-        self.navigator_toggle = PanelToggle("Case navigator")
-        self.inspector_toggle = PanelToggle("Inspector", right=True)
-        title_area = QHBoxLayout()
-        title_area.setSpacing(8)
-        title_area.addWidget(self.navigator_toggle)
         self.window_title_label = QLabel()
         self.window_title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.window_title_label.setObjectName("WindowTitleLabel")
-        title_area.addWidget(self.window_title_label, 1)
-        self.case_picker = MenuButton()
-        self.case_picker.setObjectName("CasePicker")
-        self.case_picker.setAccessibleName("Choose a benchmark")
-        self.case_picker.setToolTip("Choose a benchmark")
-        self.case_picker.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
-        self.case_picker.setMenu(QMenu(self.case_picker))
-        title_area.addWidget(self.case_picker, 0, Qt.AlignLeft)
-        top.addLayout(title_area, 1)
+        top.addWidget(self.window_title_label, 1)
 
         self.stage_bar = QWidget()
         self.stage_bar.setObjectName("StageBar")
-        self.stage_bar.setFixedHeight(34)
+        self.stage_bar.setFixedHeight(30)
         segments = QHBoxLayout(self.stage_bar)
-        segments.setContentsMargins(3, 3, 3, 3)
+        segments.setContentsMargins(2, 2, 2, 2)
         segments.setSpacing(2)
         self.stages = QButtonGroup(self)
         for index, name in enumerate(("Mesh", "Compute", "Post-Process")):
@@ -1899,7 +2272,7 @@ class MainWindow(QMainWindow):
             button.setCheckable(True)
             button.setFocusPolicy(Qt.StrongFocus)
             button.setObjectName("Stage")
-            button.setFixedHeight(28)
+            button.setFixedSize({"Mesh": 78, "Compute": 98, "Post-Process": 122}[name], 26)
             self.stages.addButton(button, index)
             segments.addWidget(button)
         top.addWidget(self.stage_bar, 0, Qt.AlignCenter)
@@ -1907,35 +2280,40 @@ class MainWindow(QMainWindow):
         actions = QHBoxLayout()
         actions.setSpacing(6)
         actions.addStretch(1)
-        self.more_button = MenuButton()
-        self.more_button.setText("Settings")
-        self.more_button.setObjectName("Settings")
+        self.more_button = SettingsButton()
         self.more_menu = QMenu(self.more_button)
-        self.more_menu.setObjectName("HeaderMenu")
-        self.keep_cache_action = QAction("Keep Temp Cache", self)
+        self.annotations = QActionGroup(self)
+        for mode in ("Dimensions", "Coordinates", "None"):
+            action = self.more_menu.addAction(mode)
+            action.setCheckable(True)
+            action.setChecked(mode == self.annotation_mode)
+            self.annotations.addAction(action)
+        self.annotations.triggered.connect(self._set_annotations)
+        self.details_action = self.more_menu.addAction("Show detailed dimensions")
+        self.details_action.setCheckable(True)
+        self.details_action.toggled.connect(self._set_annotations)
+        self.more_menu.addSeparator()
+        self.actual_action = self.more_menu.addAction("Actual size")
+        self.actual_action.triggered.connect(self._actual_size)
+        self.more_menu.addSeparator()
+        self.keep_cache_action = QAction("Keep previous results", self)
         self.keep_cache_action.setCheckable(True)
         self.keep_cache_action.toggled.connect(self.on_keep_cache_toggled)
         self.more_menu.addAction(self.keep_cache_action)
+        self.more_menu.aboutToShow.connect(self._sync_view_actions)
         self.more_button.setMenu(self.more_menu)
         actions.addWidget(self.more_button)
-        actions.addWidget(self.inspector_toggle)
         top.addLayout(actions, 1)
         layout.addWidget(header)
 
-        self.category_combo = QComboBox(self)
-        self.case_combo = QComboBox(self)
-        self.category_combo.hide()
-        self.case_combo.hide()
-        self.category_combo.currentIndexChanged.connect(self.on_category_combo_changed)
-        self.case_combo.currentIndexChanged.connect(self.on_case_combo_changed)
         self.navigator = QTreeWidget()
         self.navigator.setHeaderHidden(True)
         self.navigator.setIndentation(0)
         self.navigator.setRootIsDecorated(False)
         self.navigator.setMouseTracking(True)
         self.navigator.setItemDelegate(CaseDelegate(self.navigator))
-        self.navigator.setMinimumWidth(190)
-        self.navigator.setMaximumWidth(310)
+        self.navigator.setFixedWidth(210)
+        self.navigator.setItemsExpandable(False)
         self.navigator.setAccessibleName("Benchmarks")
         self.navigator.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.navigator.setExpandsOnDoubleClick(False)
@@ -1943,15 +2321,12 @@ class MainWindow(QMainWindow):
         for category in CATEGORY_ORDER:
             group = QTreeWidgetItem(self.navigator, [CATEGORY_LABELS[category]])
             group.setFlags(Qt.ItemIsEnabled)
-            menu = self.case_picker.menu().addMenu(CATEGORY_LABELS[category])
             for case in iter_cases_for_category(category):
                 item = QTreeWidgetItem(group, [case.display_name])
                 item.setData(0, Qt.UserRole, case.case_id)
                 item.setToolTip(0, case.display_name + "\n" + self._case_header_summary(case))
                 self.case_items[case.case_id] = item
-                menu.addAction(case.display_name, lambda checked=False, row=item: self.navigator.setCurrentItem(row))
             group.setExpanded(True)
-        self.navigator.itemClicked.connect(self._navigator_clicked)
         self.navigator.currentItemChanged.connect(self._select_benchmark)
 
         self.tabs = QTabWidget()
@@ -1966,30 +2341,16 @@ class MainWindow(QMainWindow):
         self.inspector.setObjectName("Inspector")
         self.inspector.addWidget(self.mesh_inspector)
         self.inspector.addWidget(self.compute_inspector)
-        self.inspector.setMinimumWidth(316)
-        self.inspector.setMaximumWidth(500)
-        self.splitter = QSplitter(Qt.Horizontal)
-        self.splitter.setHandleWidth(1)
-        self.splitter.setChildrenCollapsible(False)
-        self.splitter.setOpaqueResize(False)
-        self.splitter.addWidget(self.navigator)
-        self.splitter.addWidget(self.tabs)
-        self.splitter.addWidget(self.inspector)
-        self.splitter.setStretchFactor(1, 1)
-        self._nav_width, self._inspector_width = 236, 340
-        self.splitter.splitterMoved.connect(self._remember_panel_sizes)
-        self.navigator_toggle.toggled.connect(self._apply_responsive_layout)
-        self.inspector_toggle.toggled.connect(self._apply_responsive_layout)
-        layout.addWidget(self.splitter, 1)
+        self.inspector.addWidget(self.post_inspector)
+        self.inspector.setFixedWidth(332)
+        workspace = QHBoxLayout()
+        workspace.setContentsMargins(0, 0, 0, 0)
+        workspace.setSpacing(0)
+        workspace.addWidget(self.navigator)
+        workspace.addWidget(self.tabs, 1)
+        workspace.addWidget(self.inspector)
+        layout.addLayout(workspace, 1)
         self.setCentralWidget(root)
-
-    def _remember_panel_sizes(self, *_):
-        left, center, right = self.splitter.sizes()
-        if left:
-            self._nav_width = left
-        if right:
-            self._inspector_width = right
-        self._layout_canvas_tools(center)
 
     def _sync_stages(self):
         for index in range(self.tabs.count()):
@@ -1997,17 +2358,12 @@ class MainWindow(QMainWindow):
             button.setEnabled(self.tabs.isTabEnabled(index))
             button.setChecked(index == self.tabs.currentIndex())
 
-    def _navigator_clicked(self, item, column):
-        if item.childCount():
-            item.setExpanded(not item.isExpanded())
-
     def _select_benchmark(self, item, previous):
         case_id = item.data(0, Qt.UserRole) if item else None
         if not case_id or case_id == self.current_case or self.active_run_mode is not None:
             return
         self.current_category = CASE_DEFINITIONS[case_id].category_id
-        self._sync_category_combo()
-        self._refresh_case_combo(self.current_category, preferred_case_id=case_id)
+        self.current_case = case_id
         self._apply_case_params_to_inputs(case_id)
         self._apply_case_state_to_ui()
         self.mesh_left_scroll.verticalScrollBar().setValue(0)
@@ -2045,14 +2401,21 @@ class MainWindow(QMainWindow):
         column = QVBoxLayout(section)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(4)
-        heading = DisclosureButton(name)
+        if name == "Advanced":
+            heading = DisclosureButton(name, expanded=False)
+        else:
+            heading = QLabel(name)
+            heading.setObjectName("GroupHeading")
+            heading.setFixedHeight(23)
         body = QWidget()
         rows = QVBoxLayout(body)
         rows.setContentsMargins(0, 0, 0, 0)
         rows.setSpacing(6)
         column.addWidget(heading)
         column.addWidget(body)
-        heading.toggled.connect(body.setVisible)
+        if isinstance(heading, DisclosureButton):
+            heading.toggled.connect(body.setVisible)
+            body.hide()
         layout.addWidget(section)
         return section, rows
 
@@ -2063,7 +2426,10 @@ class MainWindow(QMainWindow):
         line.setContentsMargins(0, 0, 0, 0)
         line.setSpacing(8)
         label = QLabel(name)
-        label.setFixedWidth(131)
+        label.setFixedWidth(144)
+        if label.fontMetrics().horizontalAdvance(name) > 144:
+            label.setWordWrap(True)
+            row.setFixedHeight(max(34, 2 * label.fontMetrics().lineSpacing() + 2))
         label.setBuddy(control)
         control.setAccessibleName(re.sub("<[^>]+>", "", name))
         line.addWidget(label)
@@ -2078,8 +2444,14 @@ class MainWindow(QMainWindow):
         return row, suffix
 
     def _build_fields(self, layout, groups, mesh=False):
+        advanced_keys = {"eta_k", "snapshot_every", "SAVE_CYCLE_INTERVAL", "ENABLE_PNG",
+                         "SAVE_PNG_EVERY", "CYCLE_JUMP", "BAND_MARGIN_Y"}
+        ordinary, advanced = [], []
         for title, fields in groups:
-            section, rows = self._section(layout, "Steps and output" if title == "Smoke" else title)
+            ordinary.append((title, [f for f in fields if f.key not in advanced_keys]))
+            advanced.extend(f for f in fields if f.key in advanced_keys)
+        for title, fields in [*ordinary, ("Advanced", advanced)]:
+            section, rows = self._section(layout, {"Smoke": "Steps", "Phase Field": "Phase field"}.get(title, title))
             keys = []
             for field in fields:
                 name, unit = FIELD_PRESENTATION[field.key]
@@ -2090,7 +2462,8 @@ class MainWindow(QMainWindow):
                 edit.setAlignment(Qt.AlignRight)
                 edit.textChanged.connect(lambda text, key=field.key: self.on_input_changed(key, mesh))
                 row, suffix = self._input_row(rows, name, edit, unit)
-                row.setToolTip(f"{field.label}\n{field.key}")
+                hint = FIELD_DEFINITIONS.get(field.key, field.label)
+                row.setToolTip(f"{hint}" + (f" ({unit})" if unit else "") + f"\n{field.key}")
                 self.inputs[field.key] = edit
                 self.field_bindings[field.key] = (row, suffix)
                 keys.append(field.key)
@@ -2098,11 +2471,12 @@ class MainWindow(QMainWindow):
 
     def _build_mesh_tab(self):
         self.mesh_inspector, form, self.mesh_left_scroll, bottom = self._inspector_panel("Mesh settings")
+        self.mesh_form = form
         self._build_fields(form, MESH_FIELD_SPECS, mesh=True)
         self.generate_mesh_button = QPushButton("Generate Mesh")
         self.generate_mesh_button.setProperty("variant", "primary")
         self.generate_mesh_button.clicked.connect(self.start_mesh_generation)
-        self.cancel_mesh_button = QPushButton("Cancel")
+        self.cancel_mesh_button = StopButton("Cancel")
         self.cancel_mesh_button.clicked.connect(self.stop_run)
         self.cancel_mesh_button.setProperty("variant", "danger")
         self.mesh_status_label = QLabel()
@@ -2115,7 +2489,7 @@ class MainWindow(QMainWindow):
         bottom.addLayout(actions)
         for action in (self.generate_mesh_button, self.cancel_mesh_button):
             action.setFixedHeight(32)
-            action.setFixedWidth(138)
+            action.setFixedWidth(148)
             actions.addWidget(action)
 
         page = QWidget()
@@ -2133,13 +2507,12 @@ class MainWindow(QMainWindow):
         self.mesh_zoom = self._zoom_tools(self.mesh_preview_label)
         head.addWidget(self.mesh_zoom)
         layout.addLayout(head)
-        self.specimen_outline = SpecimenOutline(self)
-        layout.addWidget(self.specimen_outline, 1)
         layout.addWidget(self.mesh_preview_label, 1)
         return page
 
     def _build_compute_tab(self):
         self.compute_inspector, form, self.compute_left_scroll, bottom = self._inspector_panel("Compute settings")
+        self.compute_form = form
         self.run_profile_box, options = self._section(form, "Run setup")
         self.run_profile_combo = PopupButton()
         for profile_id in RUN_PROFILE_ORDER:
@@ -2154,35 +2527,49 @@ class MainWindow(QMainWindow):
         self.split_row, _ = self._input_row(options, "Energy split", self.split_combo)
         self._build_fields(form, COMPUTE_FIELD_SPECS)
 
-        self.scan_editor_box, scan_layout = self._section(form, "Parameter scan")
-        self.scan_table = QTableWidget(0, 0)
-        self.scan_table.verticalHeader().setVisible(False)
-        self.scan_table.verticalHeader().setDefaultSectionSize(27)
-        self.scan_table.horizontalHeader().setMinimumSectionSize(32)
-        self.scan_table.setHorizontalScrollMode(QTableWidget.ScrollPerPixel)
-        self.scan_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.scan_table.setSelectionMode(QTableWidget.SingleSelection)
-        self.scan_table.setShowGrid(False)
-        self.scan_table.setWordWrap(False)
-        self.scan_table.itemChanged.connect(self.on_scan_item_changed)
-        self.scan_table.itemSelectionChanged.connect(self.on_scan_selection_changed)
-        scan_layout.addWidget(self.scan_table)
-        self.scan_title = QLineEdit()
-        self.scan_title.setFixedHeight(28)
-        self.scan_title.setPlaceholderText("Select a row")
-        self.scan_title.textEdited.connect(self._edit_scan_title)
-        self.scan_title_row, _ = self._input_row(scan_layout, "Case title", self.scan_title)
-        scan_buttons = QHBoxLayout()
-        scan_buttons.setSpacing(6)
+        self.scan_editor_box, study = self._section(form, "Parameter study")
+        self.study_list = QListWidget()
+        self.study_list.setAccessibleName("Study cases")
+        self.study_list.setItemDelegate(StudyDelegate(self.study_list))
+        self.study_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.study_list.setSelectionMode(QListWidget.SingleSelection)
+        self.study_list.currentRowChanged.connect(self._study_selected)
+        self.study_list.itemDoubleClicked.connect(self._rename_study)
+        study.addWidget(self.study_list)
+        actions = QHBoxLayout()
+        actions.setSpacing(5)
         self.scan_add_button = QPushButton("Add")
         self.scan_remove_button = QPushButton("Remove")
         self.scan_reset_button = QPushButton("Reset")
-        self.scan_add_button.clicked.connect(self.on_scan_add_row)
-        self.scan_remove_button.clicked.connect(self.on_scan_remove_row)
-        self.scan_reset_button.clicked.connect(self.on_scan_reset_default)
-        for button in (self.scan_add_button, self.scan_remove_button, self.scan_reset_button):
-            scan_buttons.addWidget(button)
-        scan_layout.addLayout(scan_buttons)
+        self.rename_study_button = QPushButton("Rename")
+        for button, slot in (
+            (self.scan_add_button, self.on_scan_add_row),
+            (self.scan_remove_button, self.on_scan_remove_row),
+            (self.rename_study_button, self._rename_study),
+            (self.scan_reset_button, self.on_scan_reset_default),
+        ):
+            button.setObjectName("StudyAction")
+            button.clicked.connect(slot)
+            actions.addWidget(button)
+        study.addLayout(actions)
+        self.study_description = self._create_control_label("")
+        study.addWidget(self.study_description)
+        self.study_fields = {}
+        for key, (label, unit, hint) in STUDY_FIELDS.items():
+            edit = QLineEdit()
+            edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            edit.setFixedHeight(28)
+            edit.setMinimumWidth(54)
+            edit.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            edit.textEdited.connect(lambda value, key=key: self._edit_study(key, value))
+            edit.editingFinished.connect(lambda key=key: self._format_ratio(key))
+            row, _ = self._input_row(study, label, edit, unit)
+            row.setToolTip(hint + (f" ({unit})" if unit else ""))
+            self.study_fields[key] = (row, edit)
+        self._study_form = form
+        self._study_form.removeWidget(self.scan_editor_box)
+        self.mesh_form.insertWidget(0, self.scan_editor_box)
+        self._study_form = self.mesh_form
 
         self.compute_status_label = QLabel()
         self.compute_status_label.setObjectName("StatusCard")
@@ -2198,7 +2585,7 @@ class MainWindow(QMainWindow):
         actions = QHBoxLayout()
         actions.setSpacing(8)
         self.run_button = QPushButton("Run")
-        self.stop_button = QPushButton("Stop")
+        self.stop_button = StopButton("Stop")
         self.run_button.setProperty("variant", "primary")
         self.stop_button.setProperty("variant", "danger")
         self.run_button.clicked.connect(self.start_run)
@@ -2214,54 +2601,53 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(16, 0, 16, 8)
         layout.setSpacing(4)
         self.compute_preview_card = page
-        self.compute_view_title = self._create_section_label("Mesh preview")
-        self.compute_view_title.setFixedHeight(44)
+        self.compute_view_title = self._create_section_label("Finite element mesh")
+        self.compute_view_title.setFixedHeight(40)
         canvas_bar = QHBoxLayout()
-        canvas_bar.addWidget(self.compute_view_title, 1)
-        self.field_selector = PopupButton()
-        self.field_selector.setAccessibleName("Live field")
-        self.field_selector.addItems(["Damage", "von Mises stress"])
-        self.field_selector.setFixedWidth(160)
-        self.field_selector.currentIndexChanged.connect(self._sync_compute_canvas)
-        canvas_bar.addWidget(self.field_selector)
-        self.compute_mesh = self._create_image_viewer("Mesh preview")
+        canvas_bar.addWidget(self.compute_view_title)
+        self.field_bar = QWidget()
+        self.field_bar.setObjectName("StageBar")
+        self.field_bar.setFixedHeight(29)
+        buttons = QHBoxLayout(self.field_bar)
+        buttons.setContentsMargins(2, 2, 2, 2)
+        buttons.setSpacing(2)
+        self.field_selector = QButtonGroup(self)
+        for index, name in enumerate(("Damage", "Stress")):
+            button = QPushButton(name)
+            button.setObjectName("Stage")
+            button.setCheckable(True)
+            button.setFixedSize(82, 25)
+            button.setToolTip("Damage d" if index == 0 else "Effective von Mises stress (MPa)")
+            buttons.addWidget(button)
+            self.field_selector.addButton(button, index)
+        self.field_selector.button(0).setChecked(True)
+        self.field_selector.buttonClicked[int].connect(self._refresh_compute_live_previews)
+        canvas_bar.addWidget(self.field_bar)
+        canvas_bar.addStretch()
+        self.compute_mesh = self._create_image_viewer("Finite element mesh")
         self.compute_zoom = self._zoom_tools(self.compute_mesh)
         canvas_bar.addWidget(self.compute_zoom)
-        layout.addLayout(canvas_bar)
-        self.compute_outline = SpecimenOutline(self)
-        layout.addWidget(self.compute_outline, 1)
-        layout.addWidget(self.compute_mesh, 1)
-
-        self.compute_preview_row = QWidget()
-        previews = QHBoxLayout(self.compute_preview_row)
-        previews.setContentsMargins(0, 0, 0, 0)
-        previews.setSpacing(12)
-        self.compute_fields = []
-        for title in ("Damage", "Effective von Mises stress"):
-            panel = QWidget()
-            column = QVBoxLayout(panel)
-            column.setContentsMargins(0, 0, 0, 0)
-            caption = self._create_control_label(title)
-            caption.setAlignment(Qt.AlignCenter)
-            column.addWidget(caption)
-            viewer = self._create_image_viewer("", surface_variant="borderless", fixed_fit=True)
-            column.addWidget(viewer, 1)
-            previews.addWidget(panel, 1)
-            self.compute_fields.append((panel, viewer, caption))
-        self.compute_damage_card, self.damage_label, _ = self.compute_fields[0]
-        self.compute_displacement_card, self.displacement_label, _ = self.compute_fields[1]
-        layout.addWidget(self.compute_preview_row, 3)
+        bar = QWidget()
+        bar.setFixedHeight(44)
+        canvas_bar.setContentsMargins(0, 0, 0, 0)
+        bar.setLayout(canvas_bar)
+        layout.addWidget(bar)
+        layout.addWidget(self.compute_mesh, 65)
         self.compute_curve_card = QWidget()
         curve = QVBoxLayout(self.compute_curve_card)
         curve.setContentsMargins(0, 0, 0, 0)
         curve.setSpacing(2)
         self.curve_toggle_button = DisclosureButton("Live curve")
         self.curve_toggle_button.toggled.connect(self.toggle_compute_curve_card)
-        curve.addWidget(self.curve_toggle_button)
+        curve_title = QHBoxLayout()
+        curve_title.addWidget(self.curve_toggle_button)
+        self.curve_peak = self._create_control_label("")
+        curve_title.addWidget(self.curve_peak)
+        curve.addLayout(curve_title)
         self.curve_canvas = CurveCanvas()
         self.curve_surface = self.curve_canvas
         curve.addWidget(self.curve_canvas, 1)
-        layout.addWidget(self.compute_curve_card, 2)
+        layout.addWidget(self.compute_curve_card, 35)
 
         self.log_toggle = DisclosureButton("Run log", expanded=False)
         self.log_box = QPlainTextEdit()
@@ -2273,9 +2659,8 @@ class MainWindow(QMainWindow):
         self.log_toggle.toggled.connect(self._toggle_log)
         layout.addWidget(self.log_toggle)
         layout.addWidget(self.log_box)
-        for widget in (self.field_selector, self.compute_mesh, self.compute_zoom,
-                       self.compute_preview_row, self.compute_curve_card):
-            widget.hide()
+        self.compute_curve_card.hide()
+        self.field_bar.hide()
         return page
 
     def _zoom_tools(self, viewer):
@@ -2287,14 +2672,13 @@ class MainWindow(QMainWindow):
         row.setSpacing(2)
         for label, tip, handler in (
             ("−", "Zoom out", viewer.zoom_out),
-            ("+", "Zoom in", viewer.zoom_in),
             ("Fit", "Fit to window", viewer.fit_to_view),
-            ("100%", "Actual size", viewer.show_actual_size),
+            ("+", "Zoom in", viewer.zoom_in),
         ):
             button = QToolButton()
             button.setText(label)
             button.setObjectName("Zoom")
-            button.setFixedSize(28 if len(label) == 1 else 38 if label == "Fit" else 48, 26)
+            button.setFixedSize(28 if len(label) == 1 else 42, 26)
             button.setToolTip(tip)
             button.setAccessibleName(tip)
             button.setFocusPolicy(Qt.StrongFocus)
@@ -2306,56 +2690,76 @@ class MainWindow(QMainWindow):
         page = QWidget()
         page.setObjectName("TabPage")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(16, 8, 16, 8)
-        layout.setSpacing(6)
-        self.postprocess_controls_layout = QGridLayout()
-        controls = self.postprocess_controls_layout
-        controls.setContentsMargins(0, 0, 0, 0)
-        controls.setHorizontalSpacing(12)
-        controls.setVerticalSpacing(6)
+        layout.setContentsMargins(16, 0, 16, 12)
+        layout.setSpacing(0)
+        self.post_inspector, form, self.post_scroll, bottom = self._inspector_panel("Results")
         self.postprocess_view_combo = PopupButton()
         self.postprocess_view_combo.setAccessibleName("Result view")
-        self.postprocess_view_combo.setFixedWidth(180)
         self.postprocess_view_combo.currentTextChanged.connect(self.on_postprocess_view_changed)
-        controls.addWidget(self.postprocess_view_combo, 0, 0)
+        self.post_study = PopupButton()
+        self.post_study.setAccessibleName("Saved study")
+        self.post_study.currentIndexChanged.connect(self._post_study_selected)
         self.history_combo = PopupButton()
-        self.history_combo.setAccessibleName("Result file or scan case")
+        self.history_combo.setAccessibleName("Result file or frame")
         self.history_combo.currentIndexChanged.connect(self.on_history_changed)
-        self.history_combo.hide()
-
-        self.postprocess_timeline_stack = QWidget()
-        timeline = QHBoxLayout(self.postprocess_timeline_stack)
-        timeline.setContentsMargins(0, 0, 0, 0)
-        timeline.setSpacing(8)
-        self.postprocess_timeline_slider = QSlider(Qt.Horizontal)
-        self.postprocess_timeline_slider.setRange(0, 0)
-        self.postprocess_timeline_slider.setSingleStep(1)
-        self.postprocess_timeline_slider.setAccessibleName("Result frame")
-        self.postprocess_timeline_slider.setMinimumWidth(80)
-        self.postprocess_timeline_slider.valueChanged.connect(self.on_postprocess_timeline_changed)
-        self.postprocess_timeline_slider.sliderReleased.connect(self._flush_postprocess_refresh)
-        self.postprocess_timeline_value_label = self._create_control_label("")
-        self.postprocess_timeline_value_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        timeline.addWidget(self.postprocess_timeline_slider, 1)
-        timeline.addWidget(self.postprocess_timeline_value_label, 1)
-        self.postprocess_timeline_stack.hide()
-        self.postprocess_choices = QWidget()
-        choices = QHBoxLayout(self.postprocess_choices)
-        choices.setContentsMargins(0, 0, 0, 0)
-        choices.setSpacing(0)
-        choices.addWidget(self.history_combo)
-        choices.addWidget(self.postprocess_timeline_stack)
-        controls.addWidget(self.postprocess_choices, 0, 1)
-        controls.setColumnStretch(1, 1)
+        self.post_rows = {}
+        for title, control in (("View", self.postprocess_view_combo), ("Study", self.post_study),
+                               ("Frame", self.history_combo)):
+            row = QWidget()
+            stack = QVBoxLayout(row)
+            stack.setContentsMargins(0, 0, 0, 0)
+            stack.setSpacing(5)
+            heading = QLabel(title)
+            heading.setObjectName("GroupHeading")
+            heading.setBuddy(control)
+            stack.addWidget(heading)
+            stack.addWidget(control)
+            self.post_rows[control] = (row, heading)
+            form.addWidget(row)
+        self.post_rows[self.history_combo][0].hide()
+        self.post_rows[self.post_study][0].hide()
+        self.postprocess_detail_label = self._create_control_label("")
+        self.vtk_label = self._create_control_label("")
+        self.result_metadata = self._create_control_label("")
+        self.results_notice = self._create_control_label("")
+        for label in (self.postprocess_detail_label, self.result_metadata, self.vtk_label, self.results_notice):
+            label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            label.setWordWrap(True)
+            label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            form.addWidget(label)
+        self.spatial_facts, facts = self._section(form, "Details")
+        self.spatial_facts.hide()
+        self.fact_values = {}
+        for title in ("Size", "Nodes", "Elements", "Range"):
+            line = QHBoxLayout()
+            line.addWidget(self._create_control_label(title))
+            value = QLabel()
+            value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            line.addWidget(value, 1)
+            facts.addLayout(line)
+            self.fact_values[title] = (line.itemAt(0).widget(), value)
+        self.stress_status = self._create_control_label("")
+        self.stress_status.setWordWrap(True)
+        self.stress_action = QPushButton("Cancel")
+        self.stress_action.clicked.connect(self._stress_action_clicked)
+        self.stress_status.hide()
+        self.stress_action.hide()
+        form.addWidget(self.stress_status)
+        form.addWidget(self.stress_action)
+        self.export_results_button = QPushButton("Save Results")
+        self.export_results_button.setProperty("variant", "primary")
+        self.export_results_button.setFixedHeight(32)
+        self.export_results_button.clicked.connect(self.export_results)
+        bottom.addWidget(self.export_results_button)
         self.postprocess_label = self._create_image_viewer("Choose a result")
         self.post_zoom = self._zoom_tools(self.postprocess_label)
-        controls.addWidget(self.post_zoom, 0, 2)
-        self.export_results_button = QPushButton("Save Results")
-        self.export_results_button.setFixedHeight(28)
-        self.export_results_button.clicked.connect(self.export_results)
-        controls.addWidget(self.export_results_button, 0, 3)
-        self._post_wrapped = False
-        layout.addLayout(controls)
+        self.post_title = self._create_section_label("Finite element mesh")
+        self.post_title.setFixedHeight(44)
+        head = QHBoxLayout()
+        head.addWidget(self.post_title, 1)
+        head.addWidget(self.post_zoom)
+        layout.addLayout(head)
 
         self.postprocess_stack = QStackedWidget()
         self.postprocess_stack.setObjectName("PreviewSurface")
@@ -2371,24 +2775,22 @@ class MainWindow(QMainWindow):
         self.postprocess_stack.addWidget(self.postprocess_curve_canvas)
         self.postprocess_stack.addWidget(self.postprocess_table)
         layout.addWidget(self.postprocess_stack, 1)
-        metadata = QHBoxLayout()
-        self.postprocess_detail_label = QLabel("")
-        self.vtk_label = QLabel("")
-        for label in (self.postprocess_detail_label, self.vtk_label):
-            label.setObjectName("MetaCard")
-            label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            metadata.addWidget(label, 1)
-        self.stress_status = self._create_control_label("")
-        self.stress_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.stress_action = QPushButton("Cancel")
-        self.stress_action.clicked.connect(self._stress_action_clicked)
-        self.stress_status.hide()
-        self.stress_action.hide()
-        metadata.addWidget(self.stress_status, 2)
-        metadata.addWidget(self.stress_action)
-        self.vtk_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        layout.addLayout(metadata)
+        self.postprocess_timeline_stack = QWidget()
+        timeline = QHBoxLayout(self.postprocess_timeline_stack)
+        timeline.setContentsMargins(0, 8, 0, 0)
+        timeline.setSpacing(12)
+        self.postprocess_timeline_slider = QSlider(Qt.Horizontal)
+        self.postprocess_timeline_slider.setRange(0, 0)
+        self.postprocess_timeline_slider.setSingleStep(1)
+        self.postprocess_timeline_slider.setAccessibleName("Result frame")
+        self.postprocess_timeline_slider.setMinimumHeight(22)
+        self.postprocess_timeline_slider.valueChanged.connect(self.on_postprocess_timeline_changed)
+        self.postprocess_timeline_slider.sliderReleased.connect(self._flush_postprocess_refresh)
+        self.postprocess_timeline_value_label = self._create_control_label("")
+        timeline.addWidget(self.postprocess_timeline_slider, 1)
+        timeline.addWidget(self.postprocess_timeline_value_label)
+        self.postprocess_timeline_stack.hide()
+        layout.addWidget(self.postprocess_timeline_stack)
         return page
 
     def _build_toast_label(self, parent: QWidget):
@@ -2399,7 +2801,9 @@ class MainWindow(QMainWindow):
         return label
 
     def _create_image_viewer(self, text: str, *, surface_variant: str = "framed", fixed_fit: bool = False):
-        return ImagePreviewWidget(text, surface_variant=surface_variant, fixed_fit=fixed_fit, caches=self._image_caches)
+        viewer = ImagePreviewWidget(text, surface_variant=surface_variant, fixed_fit=fixed_fit, caches=self._image_caches)
+        self._viewers.append(viewer)
+        return viewer
 
     def _wrap_panel_scroll(self, content: QWidget):
         scroll = QScrollArea()
@@ -2426,13 +2830,13 @@ class MainWindow(QMainWindow):
             QScrollArea#PreviewImageArea, QStackedWidget#PreviewSurface, QTabWidget::pane {
                 background: white; border: none;
             }
-            QWidget#HeaderCard {background: #f5f5f7; border-bottom: 1px solid #d2d2d7;}
+            QWidget#HeaderCard {background: #f7f7f8; border-bottom: 1px solid #dcdce0;}
             QTabWidget, QTabBar {border: none; background: white;}
             QTreeWidget {
-                background: #ececef; border: none; padding: 6px 2px; outline: none;
+                background: #eeeef1; border: none; border-right: 1px solid #dcdce0; padding: 6px 2px; outline: none;
             }
-            QSplitter::handle {background: #d2d2d7;}
-            QSplitter::handle:hover {background: #0066cc;}
+            QStackedWidget#Inspector {border-left: 1px solid #dcdce0;}
+            QLabel#GroupHeading {font-size: 13px; font-weight: 600;}
             QStackedWidget#Inspector, QWidget#PanelCard, QScrollArea#PanelScrollArea, QWidget#Actions {
                 background: #f6f6f8; border: none;
             }
@@ -2446,7 +2850,7 @@ class MainWindow(QMainWindow):
             QLabel#StatusCard {font-size: 12px; color: #55555b;}
             QLabel#ToastLabel {color: white; background: #39393e; border-radius: 8px; padding: 8px 12px;}
             QLineEdit, QComboBox, QPlainTextEdit, QTableWidget {
-                color: #1d1d1f; background: white; selection-background-color: #d6e6fa;
+                color: #1d1d1f; background: white; selection-background-color: #dcebfc;
                 selection-color: #1d1d1f; border: 1px solid #d2d2d7; border-radius: 5px;
             }
             QLineEdit {padding: 0 7px;}
@@ -2457,6 +2861,11 @@ class MainWindow(QMainWindow):
                 color: #1d1d1f; background: white; selection-background-color: #0066cc; selection-color: white;
             }
             QPlainTextEdit#LogPanel {font-size: 12px; padding: 4px; background: #f8f8fa;}
+            QListWidget {background: white; border: 1px solid #d2d2d7; border-radius: 6px; padding: 3px;}
+            QListWidget::item {border-radius: 4px; padding: 0 8px; color: #28282b;}
+            QListWidget::item:selected {background: #dcebfc; color: #0057ae;}
+            QListWidget::item:hover:!selected {background: #f1f1f4;}
+            QListWidget:focus {border-color: #0066cc;}
             QTableWidget {font-size: 12px;}
             QHeaderView::section {
                 background: #efeff2; color: #494950; padding: 4px 2px; font-size: 12px;
@@ -2467,11 +2876,8 @@ class MainWindow(QMainWindow):
                 border: 1px solid #cccdd2; border-radius: 6px; min-height: 18px;
             }
             QToolButton {background: transparent; border-color: transparent; padding: 4px 6px;}
-            QToolButton#PanelToggle {padding: 4px 6px;}
+            QPushButton#StudyAction {padding: 4px 5px; font-size: 12px;}
             QToolButton::menu-indicator {image: none; width: 0;}
-            QToolButton#CasePicker, QToolButton#Settings {padding-right: 20px;}
-            QToolButton#CasePicker {font-weight: 600; font-size: 14px;}
-            QToolButton#Settings {color: #515157;}
             QToolButton#Zoom {font-size: 12px; padding: 0;}
             QWidget#ZoomTools {background: #f3f3f5; border-radius: 6px;}
             QToolButton#Zoom:hover {background: #e6e6ea;}
@@ -2491,19 +2897,24 @@ class MainWindow(QMainWindow):
             QPushButton#Disclosure:hover {background: #e9e9ed;}
             QWidget#StageBar {background: #e4e4e9; border-radius: 8px;}
             QPushButton#Stage {
-                padding: 0 18px; border: 1px solid transparent; background: transparent;
+                padding: 0 6px; border: 1px solid transparent; background: transparent;
                 color: #45454b; font-weight: 500; border-radius: 6px;
             }
             QPushButton#Stage:hover {background: #eeeeef;}
             QPushButton#Stage:disabled {color: #83838b;}
             QPushButton#Stage:checked {
-                color: #005cb8; background: white; font-weight: 600; border-color: #d4d4d9;
+                color: #1d1d1f; background: white; font-weight: 600; border-color: #d4d4d9;
             }
             QPushButton#Stage:focus, QPushButton#Disclosure:focus, QToolButton:focus, QPushButton:focus,
             QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus, QTableWidget:focus {border-color: #0066cc;}
             QMenu {background: white; color: #1d1d1f; padding: 4px;}
             QMenu::item {padding: 5px 22px; border-radius: 4px;}
             QMenu::item:selected {background: #0066cc; color: white;}
+            QSlider::groove:horizontal {height: 4px; background: #dedee2; border-radius: 2px;}
+            QSlider::sub-page:horizontal {background: #3478d2; border-radius: 2px;}
+            QSlider::handle:horizontal {width: 14px; margin: -6px 0; background: #fff;
+                                       border: 1px solid #a9a9af; border-radius: 8px;}
+            QSlider::handle:horizontal:focus {border-color: #0066cc;}
             QProgressBar {border: none; border-radius: 2px; background: #e2e2e6;}
             QProgressBar::chunk {border-radius: 2px; background: #0066cc;}
             QScrollBar:vertical {background: transparent; width: 9px; border: none; margin: 2px 2px 2px 0;}
@@ -2515,7 +2926,6 @@ class MainWindow(QMainWindow):
             QScrollBar::add-line, QScrollBar::sub-line {width: 0; height: 0; border: none;}
             QScrollBar::add-page, QScrollBar::sub-page {background: transparent;}
         """)
-        self._apply_responsive_layout()
 
     def _set_progress_value(self, value: float, animate: bool):
         target = max(0, min(100, round(value)))
@@ -2562,101 +2972,144 @@ class MainWindow(QMainWindow):
     def _hide_toast(self):
         self.toast_label.hide()
 
-    def _apply_responsive_layout(self):
-        if not hasattr(self, "splitter"):
-            return
-        index = self.tabs.currentIndex()
-        width = self.width()
-        self._sync_stages()
-        show_nav = self.navigator_toggle.isChecked() and width >= 1020
-        self.navigator_toggle.setVisible(width >= 1020)
-        self.navigator.setVisible(show_nav)
-        self.case_picker.setVisible(not show_nav)
-        self.window_title_label.setVisible(show_nav)
-        self.inspector_toggle.setVisible(index != self.post_tab_index)
-        show_inspector = index != self.post_tab_index and self.inspector_toggle.isChecked()
-        if index != self.post_tab_index:
-            self.inspector.setCurrentIndex(index)
-        self.inspector.setVisible(show_inspector)
-        left = min(self._nav_width, max(210, width-855)) if show_nav else 0
-        right = min(self._inspector_width, max(316, width-left-440)) if show_inspector else 0
-        center = max(260, width-left-right-int(bool(left))-int(bool(right)))
-        self.splitter.setSizes([left, center, right])
-        self._layout_canvas_tools(center)
-        self._update_case_title()
-
     def _update_case_title(self):
-        name = self._current_case_def().display_name
-        self.window_title_label.setText(name)
-        self.window_title_label.setToolTip(self._case_header_summary(self._current_case_def()))
-        max_width = max(90, (self.width()-self.stage_bar.sizeHint().width())//2-96)
-        self.case_picker.setText(self.case_picker.fontMetrics().elidedText(name, Qt.ElideRight, max_width))
-        self.case_picker.setToolTip(name + "\nChoose a benchmark")
+        case = self._current_case_def()
+        self.window_title_label.setText(case.display_name)
+        self.window_title_label.setToolTip(self._case_header_summary(case))
 
-    def _layout_canvas_tools(self, center):
-        if self.tabs.currentIndex() == self.compute_tab_index:
-            self._sync_compute_canvas(center=center)
-        if self.tabs.currentIndex() != self.post_tab_index:
-            return
-        has_choices = not self.history_combo.isHidden() or not self.postprocess_timeline_stack.isHidden()
-        wrap = center < 850 and has_choices
-        if wrap != self._post_wrapped:
-            controls = self.postprocess_controls_layout
-            controls.removeWidget(self.postprocess_choices)
-            if wrap:
-                controls.addWidget(self.postprocess_choices, 1, 0, 1, 4)
-            else:
-                controls.addWidget(self.postprocess_choices, 0, 1)
-            self._post_wrapped = wrap
+    def _set_annotations(self, *_):
+        self.annotation_mode = self.annotations.checkedAction().text()
+        self.details_action.setEnabled(self.annotation_mode == "Dimensions")
+        for viewer in self._viewers:
+            viewer.image_label.annotation_mode = self.annotation_mode
+            viewer.image_label.detailed = self.details_action.isChecked()
+            if viewer.isVisible():
+                viewer.image_label.update()
+
+    def _actual_size(self):
+        for viewer in self._viewers:
+            if viewer.isVisible():
+                viewer.show_actual_size()
+                break
+
+    def _sync_view_actions(self):
+        viewer = next((v for v in self._viewers if v.isVisible()), None)
+        spatial = bool(viewer and viewer.image_label.drawing)
+        self.annotations.setEnabled(spatial)
+        self.details_action.setEnabled(spatial and self.annotation_mode == "Dimensions" and
+                                       viewer.image_label.drawing.geometry is not None)
+        self.actual_action.setEnabled(bool(viewer and viewer.has_image()))
 
     def _scan_row(self):
-        rows = self._current_state()["scan_cases"]
-        index = max(0, self.scan_table.currentRow())
-        return rows[index] if index < len(rows) else {}
+        state = self._current_state()
+        return next((row for row in state["scan_cases"] if study_key(row) == state["study_key"]), {})
 
-    def _compute_mesh_path(self, state):
-        if not self._current_case_def().scan_editor_kind:
-            return state["mesh_preview_path"]
-        row = self._scan_row()
-        name = row.get("tag") or row.get("label")
+    def _study_caption(self, row, *, saved=False, case_id=None):
+        state = self.case_states[case_id or self.current_case]
+        key = study_key(row)
+        title, ratio = study_description(row)
+        alias = state["study_aliases"].get(key)
+        if saved and alias:
+            current = next((r for r in state["scan_cases"] if study_key(r) == key), {})
+            if not same_study(current, row):
+                alias = None
+        return alias or (f"{title}  {ratio}" if ratio else title)
+
+    def _saved_study_name(self, case_id, key):
+        saved = self.case_states[case_id]["saved_studies"]
+        if key in saved:
+            title = self._study_caption(saved[key], saved=True, case_id=case_id)
+            return f"Saved study {list(saved).index(key) + 1}" if title == "Saved study" else title
+        return "Saved study"
+
+    def _remember_studies(self, case_id, manifest):
+        state = self.case_states[case_id]
+        state["study_history"].clear()
+        state["saved_studies"] = {}
+        runtime = Path(manifest.runtime_params_path) if manifest.runtime_params_path else None
+        state["saved_params"] = load_runtime_param_map(runtime)
+        if not CASE_DEFINITIONS[case_id].scan_editor_kind:
+            return
+        rows = []
+        if runtime and runtime.is_file():
+            try:
+                rows = json.loads(runtime.read_text(encoding="utf-8")).get("scan_cases", [])
+            except (ValueError, OSError, AttributeError):
+                pass
+        if not rows:
+            summary = self._summary_csv_path(case_id)
+            table = read_csv_table_cached(summary) if summary else []
+            if table:
+                keys = [{"case_tag": "tag", "case_label": "label", "H_ratio": "h_ratio"}.get(k, k)
+                        for k in table[0]]
+                rows = [dict(zip(keys, row)) for row in table[1:]]
+        for row in rows:
+            if isinstance(row, dict) and study_key(row):
+                state["saved_studies"][study_key(row)] = dict(row)
+        if not state["saved_studies"]:
+            # Folder identifiers alone do not determine the original numerical inputs.
+            for path in (*manifest.mesh_paths, *manifest.snapshot_paths, *manifest.damage_paths, *manifest.curve_csv_paths):
+                parent = Path(path).parent
+                if parent != Path(manifest.native_output_dir) and parent.name not in state["saved_studies"]:
+                    state["saved_studies"][parent.name] = {"label": parent.name}
+
+    def _study_mesh_changed(self):
+        state = self._current_state()
+        saved = state["saved_studies"]
+        if not saved or not self._current_case_def().scan_editor_kind:
+            return False
+        return len(saved) != len(state["scan_cases"]) or any(
+            not same_study(row, saved.get(study_key(row)), STUDY_GEOMETRY) for row in state["scan_cases"]
+        )
+
+    def _inputs_changed(self):
+        state = self._current_state()
+        if not state["manifest"]:
+            return False
+        saved = state["saved_studies"]
+        if saved and (len(saved) != len(state["scan_cases"]) or any(
+                not same_study(row, saved.get(study_key(row))) for row in state["scan_cases"])):
+            return True
+        if self._current_case_def().protocol_case_name and state["saved_params"].get("split", state["split"]) != state["split"]:
+            return True
+        for key, value in state["saved_params"].items():
+            if key not in self._active_field_keys(self.current_case):
+                continue
+            raw = state["params"].get(key, "")
+            if key in BOOL_FIELDS:
+                if str(value).lower() != raw.lower():
+                    return True
+                continue
+            try:
+                if float(value) != float(raw):
+                    return True
+            except (TypeError, ValueError):
+                return True
+        return False
+
+    def _selected_paths(self, state, paths):
+        if not state["saved_studies"]:
+            return [Path(p) for p in paths]
+        return [Path(p) for p in paths if Path(p).parent.name == state["study_key"]]
+
+    def _study_mesh(self, state, suffix):
         manifest = state["manifest"]
-        if manifest and name:
-            return next((Path(p) for p in manifest.mesh_paths
-                         if p.endswith(".png") and Path(p).parent.name == name and Path(p).is_file()), None)
+        if not self._current_case_def().scan_editor_kind:
+            return state["mesh_preview_path" if suffix == ".png" else "mesh_artifact_path"]
+        if not manifest:
+            return None
+        if self.tabs.currentIndex() != self.post_tab_index:
+            row = self._scan_row()
+            if not same_study(row, state["saved_studies"].get(study_key(row)), STUDY_GEOMETRY):
+                return None
+        return next((p for p in self._selected_paths(state, manifest.mesh_paths)
+                     if p.suffix == suffix and p.is_file()), None)
 
-    def _sync_compute_canvas(self, *_, center=None):
+    def _sync_compute_canvas(self):
         if self.tabs.currentIndex() != self.compute_tab_index:
             return
         state = self._current_state()
-        has_curve = bool(state["curve_x"] and state["curve_y"])
-        damage = self.damage_label.has_image()
-        stress = self.displacement_label.has_image()
-        fields = damage or stress
-        waiting = not fields and (not has_curve or self._compute_curve_collapsed)
-        mesh = self._compute_mesh_path(state) if waiting else None
-        if mesh:
-            self.compute_mesh.set_image(Path(mesh), "Mesh preview")
-        has_mesh = bool(mesh and self.compute_mesh.has_image())
-        self.compute_outline.setVisible(waiting and not has_mesh)
-        self.compute_mesh.setVisible(waiting and has_mesh)
-        self.compute_zoom.setVisible(waiting and has_mesh)
-        self.compute_preview_row.setVisible(fields)
-        width = self.tabs.width() if center is None else center
-        switch = damage and stress and width < 620
-        self.field_selector.setVisible(switch)
-        for i, (panel, viewer, caption) in enumerate(self.compute_fields):
-            panel.setVisible(viewer.has_image() and (not switch or i == self.field_selector.currentIndex()))
-            caption.setVisible(damage and stress and not switch)
-        if waiting:
-            title = "Mesh preview" if has_mesh else "Specimen outline"
-        elif damage and stress:
-            title = "Live fields" if self.active_run_mode == "compute" else "Fields"
-        elif fields:
-            title = "Damage" if damage else "Effective von Mises stress"
-        else:
-            title = ""
-        self.compute_view_title.setText(title)
-        self.compute_view_title.setVisible(bool(title))
+        has_curve = bool(state["curve_x"] and state["curve_y"]) and not self._inputs_changed()
         self.compute_curve_card.setVisible(has_curve)
         self.curve_surface.setVisible(not self._compute_curve_collapsed)
         self.compute_curve_card.setMaximumHeight(28 if self._compute_curve_collapsed else 16777215)
@@ -2688,34 +3141,9 @@ class MainWindow(QMainWindow):
         write_transient_cache_preference(self.keep_transient_results)
         self._sync_transient_cache_button()
         self._show_toast(
-            "Temporary cache retention enabled." if self.keep_transient_results else "Temporary cache retention disabled.",
+            "Previous results will be kept" if self.keep_transient_results else "Temporary results will be cleared on exit",
             "success" if self.keep_transient_results else "warning",
         )
-
-    def _sync_category_combo(self):
-        self._syncing_selection = True
-        self.category_combo.clear()
-        for category_id in CATEGORY_ORDER:
-            self.category_combo.addItem(CATEGORY_LABELS[category_id], category_id)
-        index = self.category_combo.findData(self.current_category)
-        if index >= 0:
-            self.category_combo.setCurrentIndex(index)
-        self._syncing_selection = False
-
-    def _refresh_case_combo(self, category_id: str, preferred_case_id: str | None = None):
-        self._syncing_selection = True
-        self.case_combo.clear()
-        cases = iter_cases_for_category(category_id)
-        for case in cases:
-            self.case_combo.addItem(case.display_name, case.case_id)
-        target_case = preferred_case_id or first_case_for_category(category_id).case_id
-        index = self.case_combo.findData(target_case)
-        if index < 0 and self.case_combo.count():
-            index = 0
-        if index >= 0:
-            self.case_combo.setCurrentIndex(index)
-            self.current_case = self.case_combo.currentData()
-        self._syncing_selection = False
 
     def _load_manifest_file(self, manifest_path: Path | None):
         if manifest_path is None or not manifest_path.exists():
@@ -2770,9 +3198,9 @@ class MainWindow(QMainWindow):
                     state["params"][key] = self._format_value(saved[key])
                 if case.protocol_case_name:
                     state["split"] = saved.get("split", "spectral")
-                elif case.scan_editor_kind:
-                    rows = json.loads(runtime.read_text(encoding="utf-8")).get("scan_cases", [])
-                    if rows:
+                elif case.scan_editor_kind and state["saved_studies"]:
+                    rows = state["saved_studies"].values()
+                    if all(all(col.key in row for col in self._scan_columns_for_case(case_id)) for row in rows):
                         state["scan_cases"] = [{k: self._format_value(v) for k, v in row.items()} for row in rows]
             elif case.protocol_case_name:
                 state["mesh_ready"] = False
@@ -3238,7 +3666,7 @@ class MainWindow(QMainWindow):
         key = (self.current_case, self._current_state()["run_id"])
         preparing = key in self.visual_export_workers or self._stress_job is not None
         busy = self._save_worker is not None
-        self.export_results_button.setEnabled(not busy and not preparing)
+        self.export_results_button.setEnabled(not busy and not preparing and bool(self._current_state()["manifest"]))
         self.export_results_button.setText("Saving…" if busy else "Preparing…" if preparing else "Save Results")
         self.export_results_button.setToolTip("Waiting for rendered figures" if preparing else "Copy results to a folder")
 
@@ -3294,7 +3722,7 @@ class MainWindow(QMainWindow):
             state["history_selection"]["Visual Export"] = visual_history[-1] if visual_history else None
             write_manifest(latest_manifest_path(case_id), current_manifest)
             if self.current_case == case_id and self._current_postprocess_view() == "Visual Export":
-                self.refresh_postprocess_view(prefer_latest=True, animate=False)
+                self.refresh_postprocess_view(prefer_latest=True)
 
     def _apply_manifest_to_state(self, case_id: str, manifest_path: Path, manifest: RunManifest):
         state = self.case_states[case_id]
@@ -3307,6 +3735,16 @@ class MainWindow(QMainWindow):
         state["run_id"] = manifest.run_id
         state["run_dir"] = manifest.run_dir or None
         state["runtime_params_path"] = manifest.runtime_params_path or None
+        self._remember_studies(case_id, manifest)
+        state["frame_sources"] = {}
+        # Only exact protocol step matches can replace a raster preview with physical coordinates.
+        if case.protocol_case_name:
+            for raw in manifest.vtk_paths:
+                source = Path(raw)
+                match = re.fullmatch(r"result_" + case.protocol_case_name + r"_(?:.*?step(\d+)|final)", source.stem)
+                if match:
+                    key = int(match[1]) if match[1] else "final"
+                    state["frame_sources"][key] = source if key not in state["frame_sources"] else None
         state["mesh_ready"] = any(Path(p).is_file() and p.endswith(".msh") for p in manifest.mesh_paths) or not case.mesh_stage_enabled
         state["mesh_artifact_path"] = self._first_file(manifest.mesh_paths, suffix=".msh")
         state["mesh_preview_path"] = self._first_file(manifest.mesh_paths, suffix=".png")
@@ -3466,15 +3904,7 @@ class MainWindow(QMainWindow):
         return result
 
     def _series_label_for_path(self, case_id: str, path: Path) -> str:
-        manifest = self.case_states[case_id]["manifest"]
-        native_output_dir = Path(manifest.native_output_dir) if manifest is not None and manifest.native_output_dir else None
-        if native_output_dir is not None and path.parent != native_output_dir:
-            return path.parent.name
-        stem = path.stem
-        for prefix in ("force_displacement_", "history_"):
-            if stem.startswith(prefix):
-                stem = stem[len(prefix):]
-        return stem
+        return self._saved_study_name(case_id, path.parent.name)
 
     def _load_xy_from_csv(self, csv_path: Path, x_column: str, y_column: str) -> tuple[list[float], list[float]]:
         if not csv_path.exists():
@@ -3515,10 +3945,24 @@ class MainWindow(QMainWindow):
         body = rows[1:]
         self.postprocess_table.setColumnCount(len(headers))
         self.postprocess_table.setRowCount(len(body))
-        self.postprocess_table.setHorizontalHeaderLabels(headers)
+        names = {
+            "case_tag": "Study", "case_label": "Study", "label": "Study", "H_ratio": "H/E",
+            "H_hard_MPa": "Hardening (MPa)", "runtime_s": "Time (s)", "n_steps": "Steps",
+            "u_final_mm": "Final displacement (mm)", "f_peak_kN": "Peak force (kN)",
+            "d_final": "Final damage", "epspeq_final": "Final plastic strain",
+            "cycle_coalescence": "Coalescence cycle", "cycle_stagnation": "Stagnation cycle",
+        }
+        for key, (label, unit, _) in STUDY_FIELDS.items():
+            names[key] = label + (f" ({unit})" if unit else "")
+        self.postprocess_table.setHorizontalHeaderLabels([names.get(h, h.replace("_", " ").capitalize()) for h in headers])
         for row_index, row in enumerate(body):
-            for column_index, value in enumerate(row):
-                self.postprocess_table.setItem(row_index, column_index, QTableWidgetItem(value))
+            for column_index, (key, value) in enumerate(zip(headers, row)):
+                text = self._saved_study_name(self.current_case, value) if key in ("case_tag", "case_label", "label") else value
+                item = QTableWidgetItem(text)
+                item.setToolTip(f"{key}: {value}")
+                if key not in ("case_tag", "case_label", "label"):
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.postprocess_table.setItem(row_index, column_index, item)
 
     def _active_field_keys(self, case_id: str):
         return CASE_DEFINITIONS[case_id].editable_field_keys
@@ -3526,7 +3970,7 @@ class MainWindow(QMainWindow):
     def _field_is_applicable(self, field_key: str, case_id: str) -> bool:
         return field_key in CASE_DEFINITIONS[case_id].editable_field_keys
 
-    def _sync_visible_fields(self, animate_sections: bool = False):
+    def _sync_visible_fields(self):
         case = self._current_case_def()
         visible = set(case.editable_field_keys)
         for key, (row, unit) in self.field_bindings.items():
@@ -3534,7 +3978,7 @@ class MainWindow(QMainWindow):
             if key == "Gc":
                 text = "kN/mm" if case.category_id == "elastic_fatigue" else "N/mm"
                 unit.setText(text)
-                row.setToolTip(f"Fracture toughness ({text})\nGc")
+                row.setToolTip(f"Critical energy release rate G_c ({text})\nGc")
         for section, keys in self.section_bindings:
             section.setVisible(bool(visible.intersection(keys)))
         self.scan_editor_box.setVisible(bool(case.scan_editor_kind))
@@ -3553,55 +3997,156 @@ class MainWindow(QMainWindow):
         self._syncing_run_profile = False
 
     def _sync_scan_editor(self, case_id: str):
-        case = CASE_DEFINITIONS[case_id]
-        columns = self._scan_columns_for_case(case_id)
-        rows = self.case_states[case_id]["scan_cases"]
-        self._syncing_scan_table = True
-        self.scan_table.clear()
-        self.scan_table.setRowCount(len(rows))
-        self.scan_table.setColumnCount(len(columns))
-        short = {"label": "Case", "tag": "Name", "h_ratio": "H/E",
-                 "y_left_mm": "Left y (mm)", "y_right_mm": "Right y (mm)",
-                 "bl_radius_mm": "r₁", "tr_radius_mm": "r₂", "u_total_mm": "u", "left_scale": "Ratio"}
-        self.scan_table.setHorizontalHeaderLabels([short.get(c.key, c.label) for c in columns])
-        double = case.scan_editor_kind == "double_notched_scan"
-        self.scan_title_row.setVisible(double)
-        header = self.scan_table.horizontalHeader()
-        for col, column in enumerate(columns):
-            self.scan_table.setColumnHidden(col, column.key == "title")
-            self.scan_table.horizontalHeaderItem(col).setToolTip(column.label)
-            mode = QHeaderView.ResizeToContents if double and col == 0 else QHeaderView.Stretch
-            header.setSectionResizeMode(col, mode)
-        for row_index, row in enumerate(rows):
-            for column_index, column in enumerate(columns):
-                item = QTableWidgetItem(row.get(column.key, ""))
-                item.setToolTip(item.text())
-                if column.input_type != "str":
-                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                self.scan_table.setItem(row_index, column_index, item)
-        self.scan_table.setFixedHeight(32 + 28 * max(1, min(5, len(rows))))
-        self._syncing_scan_table = False
-        if rows:
-            self.scan_table.selectRow(0)
-        self.on_scan_selection_changed()
+        state = self.case_states[case_id]
+        rows = state["scan_cases"]
+        self._syncing_study = True
+        self.study_list.clear()
+        selected = next((i for i, row in enumerate(rows) if study_key(row) == state["study_key"]), 0)
+        for i, row in enumerate(rows):
+            item = QListWidgetItem(self.study_list)
+            item.setSizeHint(QSize(0, 28))
+            self._set_study_item(item, row)
+        self.study_list.setFixedHeight(8 + 28 * max(1, min(4, len(rows))))
+        self.study_list.setCurrentRow(selected if rows else -1)
+        state["study_key"] = study_key(rows[selected]) if rows else ""
+        self._syncing_study = False
+        self._sync_study_details()
 
-    def _edit_scan_title(self, text):
-        row = self.scan_table.currentRow()
-        if row >= 0 and self._current_case_def().scan_editor_kind == "double_notched_scan":
-            self.scan_table.item(row, 1).setText(text)
+    def _set_study_item(self, item, row):
+        title, ratio = study_description(row)
+        title = self._current_state()["study_aliases"].get(study_key(row), title)
+        metrics = self.study_list.fontMetrics()
+        width = max(120, self.inspector.width() - 86 - metrics.horizontalAdvance(ratio))
+        item.setText(metrics.elidedText(title, Qt.ElideRight, width))
+        item.setData(Qt.UserRole, study_key(row))
+        item.setData(Qt.UserRole + 1, ratio)
+        title = row.get("title")
+        item.setToolTip("\n".join(filter(None, (self._study_caption(row), title, "Double-click to rename"))))
+
+    def _sync_study_details(self):
+        row = self._scan_row()
+        for key, (line, edit) in self.study_fields.items():
+            line.setVisible(key in row)
+            if key in row:
+                edit.setText(str(row[key]))
+                self._format_ratio(key)
+        self._show_study_description(row)
+        self._update_scan_editor_enabled_state()
+
+    def _format_ratio(self, key):
+        if key not in ("h_ratio", "left_scale"):
+            return
+        edit = self.study_fields[key][1]
+        try:
+            edit.setText(precise_number(edit.text(), 2))
+        except ValueError:
+            pass
+
+    def _show_study_description(self, row):
+        custom = study_key(row) in self._current_state()["study_aliases"]
+        self.study_description.setText("  ".join(study_description(row)).strip() if custom else "")
+        self.study_description.setVisible(custom)
+
+    def _rename_study(self, *_):
+        state = self._current_state()
+        row = self._scan_row()
+        if not row or self.active_run_mode:
+            return
+        key = study_key(row)
+        text, ok = QInputDialog.getText(self, "Rename study", "Display name (blank for automatic)",
+                                        text=state["study_aliases"].get(key, ""))
+        if not ok:
+            return
+        if text.strip():
+            state["study_aliases"][key] = text.strip()
+        else:
+            state["study_aliases"].pop(key, None)
+        self._set_study_item(self.study_list.currentItem(), row)
+        self._show_study_description(row)
+        state["history_index"].clear()
+        self._dirty_views.add("post")
+
+    def _edit_study(self, key, value):
+        row = self._scan_row()
+        if key not in row:
+            return
+        row[key] = value.strip()
+        self._set_study_item(self.study_list.currentItem(), row)
+        self._show_study_description(row)
+        self._study_changed()
+
+    def _study_selected(self, index):
+        if self._syncing_study or index < 0:
+            return
+        self._select_study(self.study_list.item(index).data(Qt.UserRole))
+
+    def _select_study(self, key):
+        state = self._current_state()
+        if key == state["study_key"]:
+            return
+        selection = state["history_selection"]
+        for view in ("Mesh", "Damage", "Von Mises", "Displacement"):
+            state["study_history"][state["study_key"], view] = selection[view]
+            selection[view] = state["study_history"].get((key, view))
+        state["study_key"] = key
+        self._syncing_study = True
+        self.study_list.setCurrentRow(next((i for i, row in enumerate(state["scan_cases"])
+                                            if study_key(row) == key), -1))
+        self._syncing_study = False
+        self._sync_study_details()
+        self._study_changed()
+
+    def _study_changed(self):
+        state = self._current_state()
+        state["history_index"].clear()
+        self._dirty_views.update(("mesh", "fields", "post", "curve"))
+        mesh_changed = self._study_mesh_changed()
+        if self.active_run_mode is None:
+            self.run_button.setEnabled(state["mesh_ready"] and not mesh_changed)
+            self.mesh_status_label.setText("Regenerate mesh" if mesh_changed else state["mesh_status"])
+            status = "Regenerate mesh before running" if mesh_changed else (
+                "Inputs changed. Run to update results." if self._inputs_changed() else state["compute_status"])
+            self.compute_status_label.setText(status)
+        self._sync_current_page()
 
     def _update_scan_editor_enabled_state(self):
         case = self._current_case_def()
         enabled = self.active_run_mode is None and case.is_ready and bool(case.scan_editor_kind)
         self.run_profile_box.setEnabled(self.active_run_mode is None and case.is_ready)
         self.run_profile_combo.setEnabled(self.active_run_mode is None and case.is_ready)
-        self.scan_table.setEnabled(enabled)
-        self.scan_title.setEnabled(enabled and self.scan_table.currentRow() >= 0)
+        self.study_list.setEnabled(enabled)
+        for _, edit in self.study_fields.values():
+            edit.setEnabled(enabled and self.study_list.currentRow() >= 0)
         self.scan_add_button.setEnabled(enabled)
+        self.scan_remove_button.setEnabled(enabled and self.study_list.count() > 1 and self.study_list.currentRow() >= 0)
+        self.rename_study_button.setEnabled(enabled and self.study_list.currentRow() >= 0)
         self.scan_reset_button.setEnabled(enabled)
-        self.scan_remove_button.setEnabled(enabled and self.scan_table.currentRow() >= 0)
 
-    def _apply_case_params_to_inputs(self, case_id: str, animate_sections: bool = False):
+    def _sync_post_studies(self, view):
+        state = self._current_state()
+        combo = self.post_study
+        visible = bool(state["saved_studies"]) and view in ("Mesh", "Damage", "Displacement", "Von Mises")
+        self.post_rows[combo][0].setVisible(visible)
+        if not visible:
+            return
+        combo.blockSignals(True)
+        combo.clear()
+        for key in state["saved_studies"]:
+            title = self._saved_study_name(self.current_case, key)
+            combo.addItem(title, key)
+            combo.setItemData(combo.count() - 1, title, Qt.ToolTipRole)
+        key = state["study_key"]
+        if combo.findData(key) < 0:
+            combo.addItem("Not calculated", key)
+        combo.setCurrentIndex(combo.findData(key))
+        combo.setToolTip(combo.currentText())
+        combo.blockSignals(False)
+
+    def _post_study_selected(self, index):
+        if index >= 0:
+            self._select_study(self.post_study.itemData(index))
+
+    def _apply_case_params_to_inputs(self, case_id: str):
         self._ensure_manifest_loaded(case_id)
         self._syncing_inputs = True
         params = self.case_states[case_id]["params"]
@@ -3624,10 +4169,15 @@ class MainWindow(QMainWindow):
         self.compute_status_label.setText(state["compute_status"])
         self.compute_status_label.setToolTip(state["compute_status"])
         self._set_progress_value(state["progress"], animate=False)
+        for viewer in self._viewers:
+            if viewer._loading:
+                viewer.spatial_key = None
         self._log_reset = self._log_reset or self._log_case != self.current_case
         self._postprocess_refresh_timer.stop()
         self._pending_postprocess_refresh = None
         self._curve_refresh_timer.stop()
+        self._available_stress = None
+        self.field_selector.button(0).setChecked(True)
         self._dirty_views.update(("mesh", "fields", "curve", "post"))
         self._cancel_frame_request()
         self._cancel_stress_job()
@@ -3641,7 +4191,7 @@ class MainWindow(QMainWindow):
         page = self.tabs.currentIndex()
         if page == self.mesh_tab_index and "mesh" in self._dirty_views:
             self._dirty_views.discard("mesh")
-            self._set_label_image(self.mesh_preview_label, self._current_state()["mesh_preview_path"], self._mesh_placeholder())
+            self._show_mesh(self.mesh_preview_label)
         elif page == self.compute_tab_index:
             if "fields" in self._dirty_views:
                 self._refresh_compute_live_previews()
@@ -3649,15 +4199,12 @@ class MainWindow(QMainWindow):
                 self._flush_live_curve_refresh()
             self._flush_log()
         elif page == self.post_tab_index and "post" in self._dirty_views:
-            self.refresh_postprocess_view(prefer_latest=False, animate=False)
+            self.refresh_postprocess_view(prefer_latest=False)
 
     def _update_input_enabled_state(self):
         case = self._current_case_def()
         inputs_enabled = self.active_run_mode is None and case.is_ready
-        self.case_picker.setEnabled(self.active_run_mode is None)
         self.navigator.setEnabled(self.active_run_mode is None)
-        self.category_combo.setEnabled(self.active_run_mode is None)
-        self.case_combo.setEnabled(self.active_run_mode is None)
         for key, widget in self.inputs.items():
             widget.setEnabled(inputs_enabled and self._field_is_applicable(key, case.case_id))
         self._update_scan_editor_enabled_state()
@@ -3675,8 +4222,8 @@ class MainWindow(QMainWindow):
 
         if case.mesh_stage_enabled:
             self.tabs.setTabEnabled(self.compute_tab_index, mesh_ready or self.active_run_mode == "compute")
-            self.tabs.setTabEnabled(self.post_tab_index, mesh_ready)
-            if not mesh_ready and self.tabs.currentIndex() != self.mesh_tab_index and self.active_run_mode is None:
+            self.tabs.setTabEnabled(self.post_tab_index, mesh_ready or state["manifest"] is not None)
+            if not mesh_ready and self.tabs.currentIndex() == self.compute_tab_index and self.active_run_mode is None:
                 self.tabs.setCurrentIndex(self.mesh_tab_index)
         else:
             self.tabs.setTabEnabled(self.compute_tab_index, True)
@@ -3689,11 +4236,21 @@ class MainWindow(QMainWindow):
         self.active_case_id = None
         self._update_input_enabled_state()
         self.generate_mesh_button.setEnabled(case.is_ready and case.mesh_stage_enabled)
-        self.inspector_toggle.setEnabled(True)
+        self.generate_mesh_button.setText("Regenerate Mesh" if state["mesh_ready"] else "Generate Mesh")
+        self.run_button.setText("Run Again" if state["compute_completed"] else "Run")
+        self.run_button.show()
+        self.stop_button.hide()
         self.generate_mesh_button.show()
         self.cancel_mesh_button.hide()
         self.cancel_mesh_button.setEnabled(False)
-        self.run_button.setEnabled(case.is_ready and (not case.mesh_stage_enabled or state["mesh_ready"]))
+        mesh_changed = self._study_mesh_changed()
+        self.run_button.setEnabled(case.is_ready and (not case.mesh_stage_enabled or state["mesh_ready"])
+                                   and not mesh_changed)
+        if mesh_changed:
+            self.mesh_status_label.setText("Regenerate mesh")
+            self.compute_status_label.setText("Regenerate mesh before running")
+        elif self._inputs_changed():
+            self.compute_status_label.setText("Inputs changed. Run to update results.")
         self.stop_button.setEnabled(False)
         self._sync_stages()
 
@@ -3705,11 +4262,11 @@ class MainWindow(QMainWindow):
         self.cancel_mesh_button.setVisible(run_mode == "mesh")
         self.generate_mesh_button.setVisible(run_mode != "mesh")
         self.cancel_mesh_button.setEnabled(run_mode == "mesh")
-        if run_mode == "mesh":
-            self.inspector_toggle.setChecked(True)
-            self.inspector_toggle.setEnabled(False)
         self.run_button.setEnabled(False)
         self.stop_button.setEnabled(run_mode == "compute")
+        self.stop_button.setVisible(run_mode == "compute")
+        self.run_button.setVisible(run_mode != "compute")
+        (self.stop_button if run_mode == "compute" else self.cancel_mesh_button).arm()
         if run_mode == "mesh":
             self.tabs.setTabEnabled(self.compute_tab_index, False)
         self.tabs.setTabEnabled(self.post_tab_index, False)
@@ -3717,14 +4274,131 @@ class MainWindow(QMainWindow):
         self._sync_stages()
         self._sync_compute_canvas()
 
-    def _show_outline(self, visible):
-        self.specimen_outline.setVisible(visible)
-        self.mesh_preview_label.setVisible(not visible)
-        scan = " (first case)" if self._current_state()["scan_cases"] else ""
-        self.mesh_zoom.setVisible(not visible and self.mesh_preview_label.has_image())
-        self.preview_title.setText("Specimen outline" + scan if visible else "Mesh preview")
-        if visible:
-            self.specimen_outline.update()
+    def _geometry(self, saved=False):
+        state = self._current_state()
+        row = state["saved_studies"].get(state["study_key"], {}) if saved else self._scan_row()
+        params = state["saved_params"] if saved and state["saved_params"] else state["params"]
+        try:
+            return SpecimenGeometry(self.current_case, params, row)
+        except (TypeError, ValueError, KeyError, OverflowError):
+            return None
+
+    def _show_outline(self, viewer):
+        geometry = self._geometry()
+        viewer.spatial_key = None
+        if geometry is None:
+            viewer.clear_image("Check the specimen dimensions.")
+        else:
+            viewer.show_spatial(SpatialDrawing(geometry), ("outline", self.current_case, self._current_state()["study_key"]))
+
+    def _show_mesh(self, viewer):
+        state = self._current_state()
+        source = self._study_mesh(state, ".msh")
+        png = self._study_mesh(state, ".png")
+        version = file_version(source) if source else None
+        if version and version[2] > 64:
+            self._show_spatial(viewer, source, "Mesh", png)
+        elif png:
+            viewer.set_image(png, self._mesh_placeholder())
+        else:
+            self._show_outline(viewer)
+        title = "Finite element mesh" if source or png else "Specimen outline"
+        if viewer is self.mesh_preview_label:
+            self.preview_title.setText(title)
+        else:
+            self.compute_view_title.setText(title)
+
+    def _show_spatial(self, viewer, source, field, fallback=None, limit=None):
+        version = file_version(source)
+        if not version:
+            viewer.set_image(fallback, "Result file unavailable")
+            return
+        palette = {"Mesh": "", "Damage": "turbo" if self._current_case_def().protocol_case_name else "jet",
+                   "Displacement": "viridis", "Von Mises": "plasma"}[field]
+        if field == "Damage":
+            limit = 1.
+        stress_unit = "GPa" if self.current_category == "elastic_fatigue" else "MPa"
+        key = (version, field, palette, limit, 1800, stress_unit)
+        state = self._current_state()
+        group = (self.current_case, state["run_id"], state["study_key"], field)
+        if viewer.spatial_key == (key, group) and (viewer.has_image() or viewer._loading):
+            return
+        geometry = self._geometry(saved=True)
+        pixmap = self._image_caches[0].get(key)
+        if pixmap is not None and key in self._layer_meta:
+            self._layer_meta.move_to_end(key)
+            viewer.spatial_key = (key, group)
+            layer = (pixmap, *self._layer_meta[key])
+            viewer.show_spatial(SpatialDrawing(geometry, layer), (group, layer[1]), version)
+            self._spatial_metadata(viewer, key)
+            return
+        viewer.show_loading("Reading mesh…" if field == "Mesh" else "Reading field…")
+        viewer.spatial_key = (key, group)
+        self._spatial_queue[viewer] = (key, group, geometry, fallback)
+        self._start_spatial_read()
+
+    def _spatial_metadata(self, viewer, key):
+        drawing = viewer.image_label.drawing
+        if viewer is self.compute_mesh and key[1] == "Damage" and drawing.has_stress:
+            self._available_stress = key[0]
+            self.field_bar.show()
+            self.compute_view_title.hide()
+        if viewer is self.postprocess_label:
+            self._update_postprocess_meta_cards(self._current_postprocess_view())
+
+    def _start_spatial_read(self):
+        if self._spatial_reader or self._closing:
+            return
+        while self._spatial_queue:
+            viewer, (key, group, geometry, fallback) = self._spatial_queue.popitem()
+            if viewer.spatial_key != (key, group):
+                continue
+            worker = SpatialReader(key, geometry, self)
+            self._spatial_reader = worker
+            worker.finished.connect(self._spatial_ready)
+            worker.target = (viewer, group, fallback)
+            worker.start()
+            return
+
+    def _spatial_ready(self):
+        worker, self._spatial_reader = self._spatial_reader, None
+        worker.deleteLater()
+        if self._closing:
+            self._finish_close()
+            return
+        viewer, group, fallback = worker.target
+        key, version = worker.key, worker.key[0]
+        current = viewer.spatial_key == (key, group)
+        if file_version(version[0]) != version:
+            if current:
+                viewer.clear_image("Result changed. Select the frame again.")
+        elif not worker.image.isNull():
+            pixmap = QPixmap.fromImage(worker.image)
+            self._image_caches[0].put(key, pixmap)
+            self._layer_meta[key] = (worker.bounds, worker.outline, worker.legend, worker.matched,
+                                     worker.counts, worker.has_stress, worker.data_range)
+            while len(self._layer_meta) > 12:
+                self._layer_meta.popitem(last=False)
+            if current and viewer.isVisible():
+                drawing = SpatialDrawing(worker.geometry, (pixmap, *self._layer_meta[key]))
+                viewer.show_spatial(drawing, (group, worker.bounds), version)
+                self._spatial_metadata(viewer, key)
+        elif current:
+            viewer.set_image(fallback, "This file has no compatible spatial data.")
+            viewer.setToolTip(worker.error)
+            if viewer is self.postprocess_label:
+                self._update_postprocess_meta_cards(self._current_postprocess_view())
+        if current and viewer is self.postprocess_label:
+            self.post_zoom.setVisible(viewer.has_image())
+        self._start_spatial_read()
+
+    def _cancel_hidden_reads(self):
+        for viewer, name in ((self.mesh_preview_label, "mesh"), (self.compute_mesh, "fields"),
+                             (self.postprocess_label, "post")):
+            if not viewer.isVisible() and viewer.spatial_key and viewer._loading:
+                viewer.spatial_key = None
+                self._spatial_queue.pop(viewer, None)
+                self._dirty_views.add(name)
 
     def _mesh_placeholder(self):
         return "Generate mesh to view the mesh preview."
@@ -3741,37 +4415,56 @@ class MainWindow(QMainWindow):
     def _visual_placeholder(self):
         return "Result summary panels will appear here."
 
-    def _set_label_image(self, label: ImagePreviewWidget, image_path: Path | None, placeholder: str, animate=False):
-        label.set_image(image_path, placeholder)
-        if label is self.mesh_preview_label:
-            self._show_outline(not label.has_image())
+    def _frame_source(self, path):
+        if path.suffix.lower() == ".vtu":
+            return path
+        sources = self._current_state()["frame_sources"]
+        protocol = self._current_case_def().protocol_case_name
+        if sources and protocol:
+            match = re.fullmatch(rf"(?:snap|u_mag|von_mises)_{protocol}_(\d+)", path.stem)
+            if match:
+                return sources.get(int(match[1]))
+            if re.fullmatch(rf"(?:d|u_mag|von_mises)_final_{protocol}", path.stem):
+                return sources.get("final")
+        return None
 
-    def _refresh_compute_live_previews(self):
+    def _refresh_compute_live_previews(self, *_):
         if self.tabs.currentIndex() != self.compute_tab_index:
             self._dirty_views.add("fields")
             return
         self._dirty_views.discard("fields")
         state = self._current_state()
-        self._set_label_image(self.damage_label, state["latest_damage_path"], self._damage_placeholder(), animate=False)
-        self._set_label_image(
-            self.displacement_label,
-            state["latest_von_mises_path"],
-            "Run compute to view the Von Mises contour.",
-            animate=False,
-        )
-
+        stress_unit = "GPa" if self.current_category == "elastic_fatigue" else "MPa"
+        self.field_selector.button(1).setToolTip(f"Effective von Mises stress ({stress_unit})")
+        damage, stress = state["latest_damage_path"], state["latest_von_mises_path"]
+        if self._inputs_changed():
+            damage = stress = None
+        elif state["manifest"] and (state["scan_cases"] or not damage):
+            paths = self._history_paths_for_case(self.current_case, "Damage")
+            damage = paths[-1] if paths else None
+        if damage and not stress and self._available_stress:
+            source = self._frame_source(Path(damage))
+            if source and file_version(source) == self._available_stress:
+                stress = source
+        choices = (damage, stress)
+        index = self.field_selector.checkedId()
+        if not choices[index]:
+            index = 0 if damage or not stress else 1
+            self.field_selector.button(index).setChecked(True)
+        self.field_bar.setVisible(bool(damage and stress))
+        self.compute_view_title.setVisible(not (damage and stress))
+        if choices[index]:
+            field = ("Damage", "Von Mises")[index]
+            self.compute_view_title.setText(("Damage", "Equivalent stress")[index])
+            path = Path(choices[index])
+            source = self._frame_source(path)
+            if source:
+                self._show_spatial(self.compute_mesh, source, field, path if source != path else None)
+            else:
+                self.compute_mesh.set_image(path, "Preview unavailable", (self.current_case, state["run_id"], field))
+        else:
+            self._show_mesh(self.compute_mesh)
         self._sync_compute_canvas()
-
-    def _timeline_label_text(self, view_name: str, path: Path, frame_index: int, frame_count: int):
-        step_value = extract_numeric_suffix(path)
-        if view_name in {"Damage", "Displacement", "Von Mises"}:
-            frame_label = f"Frame {frame_index + 1}/{frame_count}"
-            if step_value is not None:
-                return f"{frame_label} | Step {step_value}"
-            return f"{frame_label} | {path.name}"
-        if frame_count <= 1:
-            return path.name
-        return f"Item {frame_index + 1}/{frame_count} | {path.name}"
 
     def _sync_postprocess_timeline(self, view_name):
         count = self.history_combo.count()
@@ -3786,11 +4479,13 @@ class MainWindow(QMainWindow):
         self._syncing_postprocess_timeline = False
         if visible:
             path = Path(self.history_combo.currentData())
-            text = self._timeline_label_text(view_name, path, index, count)
+            text = f"Frame {index + 1}/{count}"
             self.postprocess_timeline_value_label.setText(text)
-            self.postprocess_timeline_value_label.setToolTip(text)
+            self.postprocess_timeline_value_label.setToolTip(str(path))
         self.postprocess_timeline_stack.setVisible(visible)
-        self.history_combo.setVisible(count > 1 and not visible)
+        row, heading = self.post_rows[self.history_combo]
+        heading.setText("Frame" if visible else "Figure")
+        row.setVisible(count > 1)
 
     def _cancel_frame_request(self):
         self._prefetch_timer.stop()
@@ -3817,7 +4512,7 @@ class MainWindow(QMainWindow):
             return
         if token == self._frame_token and self.tabs.currentIndex() == self.post_tab_index:
             if file_version(version[0]) != version:
-                self.refresh_postprocess_view(False, animate=False, debounce=True)
+                self.refresh_postprocess_view(False, debounce=True)
             elif not reader.image.isNull():
                 pixmap = QPixmap.fromImage(reader.image)
                 self._image_caches[0].put(version, pixmap)
@@ -3842,11 +4537,22 @@ class MainWindow(QMainWindow):
             return
         neighbor = index + 1 if index + 1 < self.history_combo.count() else index - 1
         version = file_version(Path(self.history_combo.itemData(neighbor)))
-        if version and self._image_caches[0].get(version) is None:
+        if version and version[0].suffix.lower() == ".png" and self._image_caches[0].get(version) is None:
             self._request_frame(version, self._frame_token)
 
     def _show_history_image(self, view_name, path, placeholder):
         viewer = self.postprocess_label
+        if view_name == "Mesh":
+            if path is not None and path.suffix == ".msh":
+                self._show_spatial(viewer, path, "Mesh", self._study_mesh(self._current_state(), ".png"))
+            else:
+                viewer.set_image(path, placeholder)
+            return
+        if path and view_name in ("Damage", "Displacement", "Von Mises"):
+            source = self._frame_source(path)
+            if source:
+                self._show_spatial(viewer, source, view_name, path if source != path else None)
+                return
         if view_name == "Von Mises" and self._stress_job:
             if path is not None:
                 self._stress_job.selected = self.history_combo.currentIndex()
@@ -3877,6 +4583,8 @@ class MainWindow(QMainWindow):
 
     def _render_postprocess_view(self, view_name: str, selected_path: str | None):
         self._cancel_frame_request()
+        if self.postprocess_label._loading:
+            self.postprocess_label.spatial_key = None
         self._sync_postprocess_timeline(view_name)
         if view_name == "Curve":
             self.postprocess_stack.setCurrentWidget(self.postprocess_curve_canvas)
@@ -3904,57 +4612,43 @@ class MainWindow(QMainWindow):
         detail_text = self._postprocess_detail_text(view_name, selected_path)
         self.postprocess_detail_label.setText(detail_text if selected_path or view_name == "Comparison Curve" else "")
         self.postprocess_detail_label.setToolTip(selected_path or detail_text)
-        self.post_zoom.setVisible(self.postprocess_stack.currentWidget() is self.postprocess_label and self.postprocess_label.has_image())
+        self.post_zoom.setVisible(self.postprocess_stack.currentWidget() is self.postprocess_label
+                                  and (self.postprocess_label.has_image() or self.postprocess_label._loading))
         self._update_postprocess_meta_cards(view_name)
-        self._layout_canvas_tools(self.tabs.width())
+        self.post_title.setText(postprocess_view_display_name(self._current_case_def(), view_name))
 
     def _visible_image_path(self, view_name: str):
-        state = self._current_state()
-        if view_name == "Mesh":
-            path = self.history_combo.currentData()
-            return (Path(path) if path else state["mesh_preview_path"]), self._mesh_placeholder()
-        if view_name == "Damage":
-            path = self.history_combo.currentData()
-            return (Path(path), self._damage_placeholder()) if path else (state["latest_damage_path"], self._damage_placeholder())
-        if view_name == "Displacement":
-            path = self.history_combo.currentData()
-            return (Path(path), self._displacement_placeholder()) if path else (state["latest_displacement_path"], self._displacement_placeholder())
-        if view_name == "Von Mises":
-            path = self.history_combo.currentData()
-            if path:
-                return Path(path), self._von_mises_placeholder()
-            return None, self._von_mises_placeholder()
-        if view_name == "Visual Export":
-            path = self.history_combo.currentData()
-            return (Path(path), self._visual_placeholder()) if path else (None, self._visual_placeholder())
-        return None, "Post-process output will appear here."
+        selected = self.history_combo.currentData()
+        placeholders = {"Mesh": self._mesh_placeholder(), "Damage": self._damage_placeholder(),
+                        "Displacement": self._displacement_placeholder(), "Von Mises": self._von_mises_placeholder(),
+                        "Visual Export": self._visual_placeholder()}
+        return (Path(selected) if selected else None), placeholders.get(view_name, "No results available")
 
-    def _postprocess_detail_text(self, view_name: str, selected_path: str | None):
-        if view_name == "Summary Table":
-            return f"Summary Table: {Path(selected_path).name}" if selected_path else "Scan summary table will appear here."
+    def _result_name(self, view, path, index):
+        if view in ("Damage", "Displacement", "Von Mises"):
+            name = frame_description(view, path)
+            return name if name not in ("Damage", "Displacement", "Equivalent stress") else f"Frame {index+1}"
+        if view == "Visual Export":
+            key = next((k for k, p in self._current_state()["visual_export_paths"].items() if Path(p) == path), "")
+            return {"field_panel": "Field comparison", "mesh_overview": "Mesh overview",
+                    "load_curve": "Load curve", "curve_panel": "Response curves",
+                    "force_curve": "Force–displacement"}.get(key, f"Figure {index + 1}")
+        return postprocess_view_display_name(self._current_case_def(), view)
+
+    def _postprocess_detail_text(self, view_name, selected_path):
         if view_name == "Comparison Curve":
-            series = self._comparison_curve_series(self.current_case)
-            if series:
-                labels = ", ".join(item["label"] for item in series)
-                return f"Comparison Curve: {len(series)} Series [{labels}]"
-            return "Comparison curves will appear here."
-        if view_name == "Visual Export" and selected_path:
-            return f"Results Summary: {Path(selected_path).name}"
-        if view_name == "Von Mises" and selected_path:
-            return f"Von Mises: {Path(selected_path).name}"
-        if selected_path:
-            return f"{view_name}: {Path(selected_path).name}"
-        placeholders = {
-            "Mesh": self._mesh_placeholder(),
-            "Damage": self._damage_placeholder(),
-            "Displacement": self._displacement_placeholder(),
-            "Von Mises": self._von_mises_placeholder(),
-            "Curve": f"{postprocess_view_display_name(self._current_case_def(), 'Curve')} data will appear here.",
-            "Summary Table": "Scan summary table will appear here.",
-            "Comparison Curve": "Comparison curves will appear here.",
-            "Visual Export": self._visual_placeholder(),
-        }
-        return placeholders.get(view_name, "Post-process output will appear here.")
+            count = len(self.postprocess_curve_canvas.axes.lines)
+            return f"{count} curves" if count else "No comparison available"
+        if not selected_path:
+            return ""
+        if self.history_combo.count() > 1:
+            return ""
+        path = Path(selected_path)
+        if view_name in ("Damage", "Displacement", "Von Mises", "Visual Export"):
+            return self._result_name(view_name, path, 0)
+        if view_name == "Summary Table":
+            return f"{self.postprocess_table.rowCount()} studies"
+        return ""
 
     def _von_mises_cache_dir(self, case_id: str) -> Path | None:
         state = self.case_states[case_id]
@@ -3982,7 +4676,7 @@ class MainWindow(QMainWindow):
             self._stress_failure("Rendering cancelled")
         else:
             self._current_state()["history_index"].pop("Von Mises", None)
-            self.refresh_postprocess_view(False, animate=False)
+            self.refresh_postprocess_view(False)
 
     def _stress_failure(self, message):
         self._cancel_frame_request()
@@ -4009,11 +4703,11 @@ class MainWindow(QMainWindow):
         self._stress_version = (worker.versions, worker.runtime, worker.runtime_version)
         state["history_index"].pop("Von Mises", None)
         state["history_selection"]["Von Mises"] = str(worker.paths[worker.selected])
-        self.refresh_postprocess_view(False, animate=False)
+        self.refresh_postprocess_view(False)
 
     def _stress_frame_ready(self, worker, index):
         if worker is self._stress_job and self.history_combo.currentIndex() == index:
-            self.refresh_postprocess_view(False, animate=False)
+            self.refresh_postprocess_view(False)
 
     def _stress_finished(self, worker):
         self._stress_job = None
@@ -4024,7 +4718,7 @@ class MainWindow(QMainWindow):
             self.stress_status.hide()
             self.stress_action.hide()
             if self.postprocess_label._loading and not self._frame_reader:
-                self.refresh_postprocess_view(False, animate=False)
+                self.refresh_postprocess_view(False)
 
     def _ensure_von_mises_history(self, case_id: str):
         state = self.case_states[case_id]
@@ -4055,52 +4749,87 @@ class MainWindow(QMainWindow):
 
     def _history_paths_for_case(self, case_id: str, view_name: str):
         state = self.case_states[case_id]
-        if view_name == "Mesh":
-            if state["manifest"]:
-                return [Path(p) for p in state["manifest"].mesh_paths if p.endswith(".png") and Path(p).is_file()]
-            return [state["mesh_preview_path"]] if state["mesh_preview_path"] else []
         manifest = state["manifest"]
+        if view_name == "Visual Export":
+            return [Path(path) for path in state["visual_export_paths"].values() if Path(path).is_file()]
+        if view_name == "Mesh":
+            if manifest:
+                paths = self._selected_paths(state, manifest.mesh_paths)
+                meshes = [p for p in paths if p.suffix == ".msh" and p.is_file() and p.stat().st_size > 64]
+                return meshes or [p for p in paths if p.suffix == ".png" and p.is_file()]
+            return [state["mesh_preview_path"]] if state["mesh_preview_path"] else []
         if manifest is None:
-            if view_name == "Visual Export":
-                return [Path(path) for path in state["visual_export_paths"].values() if Path(path).exists()]
             return []
-        if view_name == "Damage":
-            paths = [Path(path) for path in manifest.snapshot_paths]
-            final_damage = state["latest_damage_path"]
-            if final_damage and final_damage not in paths:
-                paths.append(final_damage)
-            return [path for path in paths if path.exists()]
-        if view_name == "Displacement":
-            paths = [Path(path) for path in manifest.displacement_paths]
-            latest_displacement = state["latest_displacement_path"]
-            if latest_displacement and latest_displacement not in paths:
-                paths.append(latest_displacement)
-            return [path for path in paths if path.exists()]
-        if view_name == "Von Mises":
-            paths = [Path(path) for path in manifest.von_mises_paths]
-            latest_von_mises = state["latest_von_mises_path"]
-            if latest_von_mises and latest_von_mises not in paths:
-                paths.append(latest_von_mises)
-            existing_paths = [path for path in paths if path.exists()]
-            if existing_paths and (len(existing_paths) == len(paths) or not manifest.vtk_paths):
-                return existing_paths
-            return self._ensure_von_mises_history(case_id)
+        if view_name in ("Damage", "Displacement", "Von Mises"):
+            sources = {"Damage": (manifest.snapshot_paths, state["latest_damage_path"]),
+                       "Displacement": (manifest.displacement_paths, state["latest_displacement_path"]),
+                       "Von Mises": (manifest.von_mises_paths, state["latest_von_mises_path"])}
+            frames, latest = sources[view_name]
+            paths = self._selected_paths(state, frames)
+            if view_name == "Damage":
+                for path in self._selected_paths(state, manifest.damage_paths):
+                    if path not in paths:
+                        paths.append(path)
+            if latest and not state["saved_studies"] and latest not in paths:
+                paths.append(latest)
+            found = [p for p in paths if p.is_file()]
+            if view_name == "Von Mises":
+                if found and (len(found) == len(paths) or not manifest.vtk_paths):
+                    return found
+                return self._ensure_von_mises_history(case_id)
+            if found:
+                return found
+            # Read the actual stored frames when the run did not produce PNGs.
+            return [Path(p) for p in dedupe_existing_paths(self._selected_paths(state, manifest.vtk_paths))]
         if view_name == "Curve":
             return [Path(path) for path in manifest.curve_csv_paths if Path(path).exists()]
         if view_name == "Summary Table":
             summary_csv = self._summary_csv_path(case_id)
             return [summary_csv] if summary_csv is not None else []
-        if view_name == "Visual Export":
-            return [Path(path) for path in state["visual_export_paths"].values() if Path(path).exists()]
         return []
 
-    def _update_postprocess_meta_cards(self, view_name: str):
-        latest_vtk = self._current_state()["latest_vtk_path"]
-        show_vtk = bool(latest_vtk) and not is_visual_export_view(view_name)
-        self.vtk_label.setVisible(show_vtk)
-        if show_vtk and self.vtk_label.toolTip() != str(latest_vtk):
-            self.vtk_label.setText(Path(latest_vtk).name)
-            self.vtk_label.setToolTip(str(latest_vtk))
+    def _update_postprocess_meta_cards(self, view_name):
+        state = self._current_state()
+        selected = self.history_combo.currentData()
+        path = Path(selected) if selected else None
+        meta = ""
+        if path and path.suffix in (".msh", ".vtu"):
+            meta = "Reading data…" if self.postprocess_label._loading else "Source coordinates unavailable"
+        elif path and path.suffix == ".png" and view_name != "Visual Export":
+            meta = "Original image"
+        elif view_name == "Curve" and self.postprocess_curve_canvas.axes.lines:
+            line = self.postprocess_curve_canvas.axes.lines[0]
+            unit = "kN" if self._current_case_def().curve_kind == "force_displacement" else "mm"
+            meta = f"Peak {max(line.get_ydata()):.5g} {unit}"
+        drawing = self.postprocess_label.image_label.drawing
+        spatial = bool(drawing and path and self.postprocess_stack.currentWidget() is self.postprocess_label)
+        self.spatial_facts.setVisible(spatial)
+        if spatial:
+            meta = ""
+            _, _, width, height = drawing.bounds
+            nodes, cells = drawing.counts
+            values = {"Size": f"{width:g} × {height:g} mm", "Nodes": f"{nodes:,}", "Elements": f"{cells:,}"}
+            if drawing.data_range:
+                low, high = drawing.data_range
+                suffix = "" if drawing.legend[0] == "d" else " " + drawing.legend[0]
+                values["Range"] = f"{low:.4g} – {high:.4g}{suffix}"
+            for title, (label, value) in self.fact_values.items():
+                label.setVisible(title in values)
+                value.setVisible(title in values)
+                value.setText(values.get(title, ""))
+                value.setToolTip(str(path))
+        self.result_metadata.setText(meta)
+        self.result_metadata.setVisible(bool(meta))
+        self.result_metadata.setToolTip(str(path or ""))
+        self.postprocess_detail_label.setVisible(bool(self.postprocess_detail_label.text()))
+        vtk = state["latest_vtk_path"]
+        if state["saved_studies"]:
+            vtk = ""
+        self.vtk_label.setVisible(bool(vtk) and not is_visual_export_view(view_name) and not (path and path.suffix == ".vtu"))
+        self.vtk_label.setText("VTU data available")
+        self.vtk_label.setToolTip(str(vtk))
+        self.results_notice.setText("Saved results. Inputs changed." if self._inputs_changed() else "")
+        self.results_notice.setVisible(bool(self.results_notice.text()))
 
     def _schedule_live_curve_refresh(self):
         self._dirty_views.add("curve")
@@ -4118,32 +4847,28 @@ class MainWindow(QMainWindow):
             return
         self._dirty_views.discard("curve")
         state = self._current_state()
-        self.curve_canvas.set_curve_kind(self._current_case_def().curve_kind)
-        if state["curve_x"] or self.curve_canvas.axes.lines:
-            self.curve_canvas.update_curve(state["curve_x"], state["curve_y"])
+        case = self._current_case_def()
+        kind = case.comparison_curve_kind or case.curve_kind
+        if case.scan_editor_kind and state["manifest"]:
+            paths = self._selected_paths(state, state["manifest"].curve_csv_paths)
+            path = next((p for p in paths if p.name != "scan_summary.csv" and p.is_file()), None)
+            state["curve_x"], state["curve_y"] = (
+                self._load_xy_from_csv(path, *case.comparison_curve_columns) if path else ([], [])
+            )
+        if not self._inputs_changed():
+            self.curve_canvas.set_curve_kind(kind)
+            if state["curve_x"] or self.curve_canvas.axes.lines:
+                self.curve_canvas.update_curve(state["curve_x"], state["curve_y"])
+            if state["curve_y"]:
+                unit = "kN" if kind == "force_displacement" else "mm"
+                self.curve_peak.setText(f"Peak {max(state['curve_y']):.5g} {unit}")
         self._sync_compute_canvas()
-
-    def _schedule_postprocess_refresh(self, prefer_latest: bool, animate: bool):
-        self._pending_postprocess_refresh = {"prefer_latest": prefer_latest, "animate": animate}
-        if not self._postprocess_refresh_timer.isActive():
-            self._postprocess_refresh_timer.start(POSTPROCESS_REFRESH_DEBOUNCE_MS)
 
     def _flush_postprocess_refresh(self):
         self._postprocess_refresh_timer.stop()
         pending = self._pending_postprocess_refresh
-        self._pending_postprocess_refresh = None
-        if pending is None:
-            return
-        self._execute_postprocess_refresh(
-            prefer_latest=bool(pending["prefer_latest"]),
-            animate=bool(pending["animate"]),
-        )
-
-    def _execute_postprocess_refresh(self, prefer_latest: bool, animate: bool):
-        self._refresh_history_combo(prefer_latest=prefer_latest)
-        view_name = self._current_postprocess_view()
-        selected_path = self.history_combo.currentData()
-        self._render_postprocess_view(view_name, selected_path)
+        if pending is not None:
+            self.refresh_postprocess_view(pending, debounce=False)
 
     def _refresh_history_combo(self, prefer_latest: bool):
         view = self._current_postprocess_view()
@@ -4153,7 +4878,8 @@ class MainWindow(QMainWindow):
             "Mesh": "mesh_paths", "Damage": "snapshot_paths", "Displacement": "displacement_paths",
             "Von Mises": "von_mises_paths", "Curve": "curve_csv_paths", "Summary Table": "curve_csv_paths",
         }.get(view, ""), ())
-        version = (state["run_id"], id(manifest), id(source), len(source))
+        extra = (len(manifest.damage_paths), len(manifest.vtk_paths)) if manifest else ()
+        version = (state["run_id"], id(manifest), id(source), len(source), state["study_key"], extra)
         cached = state["history_index"].get(view)
         selected = state["history_selection"].get(view)
         if cached and cached[0] == version:
@@ -4177,10 +4903,11 @@ class MainWindow(QMainWindow):
         combo = self.history_combo
         if self._history_model is not paths:
             self._history_model = paths
+            self._sync_post_studies(view)
             combo.clear()
-            by_case = state["scan_cases"] and view in {"Mesh", "Curve"}
-            for path in paths:
-                combo.addItem(path.parent.name if by_case else path.name, str(path))
+            for i, path in enumerate(paths):
+                combo.addItem(self._result_name(view, path, i), str(path))
+                combo.setItemData(i, str(path), Qt.ToolTipRole)
             combo.setEnabled(bool(paths))
         if paths:
             if prefer_latest or selected is None:
@@ -4191,32 +4918,6 @@ class MainWindow(QMainWindow):
         state["history_selection"][view] = combo.currentData()
         combo.setToolTip(combo.currentData() or "")
         self._syncing_history = False
-
-    def on_category_combo_changed(self, _index: int):
-        if self._syncing_selection:
-            return
-        category_id = self.category_combo.currentData()
-        if not category_id or category_id == self.current_category:
-            return
-        self.current_category = category_id
-        preferred_case = first_case_for_category(category_id).case_id
-        self._refresh_case_combo(category_id, preferred_case_id=preferred_case)
-        self.current_case = self.case_combo.currentData()
-        self._apply_case_params_to_inputs(self.current_case)
-        self._apply_case_state_to_ui()
-        self._set_idle_state()
-
-    def on_case_combo_changed(self, _index: int):
-        if self._syncing_selection:
-            return
-        case_id = self.case_combo.currentData()
-        if not case_id or case_id == self.current_case:
-            return
-        self.current_case = case_id
-        self.current_category = CASE_DEFINITIONS[case_id].category_id
-        self._apply_case_params_to_inputs(case_id)
-        self._apply_case_state_to_ui()
-        self._set_idle_state()
 
     def on_input_changed(self, field_key: str, mesh_field: bool):
         if self._syncing_inputs:
@@ -4230,10 +4931,13 @@ class MainWindow(QMainWindow):
                 self._dirty_views.discard("mesh")
                 self.run_button.setEnabled(False)
                 self.mesh_status_label.setText(state["mesh_status"])
-                self._set_label_image(self.mesh_preview_label, None, self._mesh_placeholder())
+                self.preview_title.setText("Specimen outline")
+                self.generate_mesh_button.setText("Generate Mesh")
                 self._update_tab_availability()
                 self._sync_stages()
-            self.specimen_outline.update()
+            self._show_outline(self.mesh_preview_label)
+        else:
+            self._inputs_edited()
 
     def on_run_profile_changed(self, _index: int):
         if self._syncing_run_profile:
@@ -4254,67 +4958,65 @@ class MainWindow(QMainWindow):
         for key in keys:
             self.inputs[key].setText(state["params"][key])
         self._syncing_inputs = False
+        self._inputs_edited()
+
+    def _inputs_edited(self):
+        state = self._current_state()
+        if not state["compute_completed"]:
+            return
+        changed = self._inputs_changed()
+        self.compute_status_label.setText("Inputs changed. Run to update results." if changed else state["compute_status"])
+        self._dirty_views.update(("post", "fields", "curve"))
+        if self.tabs.currentIndex() == self.compute_tab_index:
+            if changed:
+                self.compute_curve_card.hide()
+                self.field_bar.hide()
+                self.compute_view_title.show()
+                self.compute_view_title.setText("Inputs changed")
+                self.compute_mesh.clear_image("Run to update results")
+            self._edit_timer.start()
 
     def on_split_changed(self, _index: int):
         if not self._syncing_run_profile:
             self._current_state()["split"] = self.split_combo.currentData()
-
-    def on_scan_item_changed(self, item: QTableWidgetItem):
-        if self._syncing_scan_table:
-            return
-        columns = self._scan_columns_for_case(self.current_case)
-        if not columns:
-            return
-        row_index = item.row()
-        column = columns[item.column()]
-        rows = self._current_state()["scan_cases"]
-        while row_index >= len(rows):
-            rows.append(self._default_scan_row(self.current_case, len(rows)))
-        rows[row_index][column.key] = item.text().strip()
-        self.specimen_outline.update()
-        self.compute_outline.update()
-        self._sync_compute_canvas()
-
-    def on_scan_selection_changed(self):
-        if self._syncing_scan_table:
-            return
-        if self._current_case_def().scan_editor_kind == "double_notched_scan":
-            item = self.scan_table.item(self.scan_table.currentRow(), 1)
-            self.scan_title.setText(item.text() if item else "")
-        self._update_scan_editor_enabled_state()
-        if self._current_case_def().scan_editor_kind:
-            self.compute_outline.update()
-            self._sync_compute_canvas()
+            self._inputs_edited()
 
     def on_scan_add_row(self):
-        case = self._current_case_def()
-        if not case.scan_editor_kind:
+        state = self._current_state()
+        rows = state["scan_cases"]
+        if not rows:
             return
-        rows = self._current_state()["scan_cases"]
-        rows.append(self._default_scan_row(case.case_id, len(rows)))
-        self._sync_scan_editor(case.case_id)
-        last_row = self.scan_table.rowCount() - 1
-        if last_row >= 0:
-            self.scan_table.selectRow(last_row)
+        copy = dict(self._scan_row() or rows[0])
+        taken = {study_key(row).casefold() for row in rows} | {key.casefold() for key in state["saved_studies"]}
+        index = len(rows) + 1
+        while f"case_{index}" in taken:
+            index += 1
+        copy["tag" if "tag" in copy else "label"] = f"case_{index}"
+        if "title" in copy:
+            copy["title"] = f"Loading case {index}"
+        rows.append(copy)
+        state["study_key"] = study_key(copy)
+        self._sync_scan_editor(self.current_case)
+        self._study_changed()
 
     def on_scan_remove_row(self):
-        case = self._current_case_def()
-        if not case.scan_editor_kind:
+        state = self._current_state()
+        rows = state["scan_cases"]
+        index = self.study_list.currentRow()
+        if index < 0 or len(rows) <= 1:
             return
-        row_index = self.scan_table.currentRow()
-        if row_index < 0:
-            return
-        rows = self._current_state()["scan_cases"]
-        if 0 <= row_index < len(rows):
-            del rows[row_index]
-        self._sync_scan_editor(case.case_id)
-        if self.scan_table.rowCount():
-            self.scan_table.selectRow(min(row_index, self.scan_table.rowCount() - 1))
+        removed = rows.pop(index)
+        state["study_aliases"].pop(study_key(removed), None)
+        state["study_key"] = study_key(rows[min(index, len(rows) - 1)])
+        self._sync_scan_editor(self.current_case)
+        self._study_changed()
 
     def on_scan_reset_default(self):
-        case = self._current_case_def()
-        self._current_state()["scan_cases"] = self._clone_default_scan_cases(case.case_id)
-        self._sync_scan_editor(case.case_id)
+        state = self._current_state()
+        state["scan_cases"] = self._clone_default_scan_cases(self.current_case)
+        state["study_aliases"].clear()
+        self._sync_scan_editor(self.current_case)
+        self._study_changed()
 
     def on_postprocess_view_changed(self, _view_name: str):
         if self._syncing_postprocess_view:
@@ -4379,10 +5081,19 @@ class MainWindow(QMainWindow):
         if self.active_run_mode == "mesh":
             if self.worker is not None and self.worker._stop_requested:
                 return
+            if text.startswith("Generating mesh…\n"):
+                key = text.splitlines()[-1]
+                row = next((r for r in state["scan_cases"] if study_key(r) == key), None)
+                text = "Generating mesh…" + ("\n" + self._study_caption(row) if row else "")
             state["mesh_status"] = text
             if self.active_case_id == self.current_case:
                 self.mesh_status_label.setText(text)
         else:
+            if isinstance(self.worker, BatchJuliaWorker) and not text.startswith(("Preparing", "Stopping")):
+                match = re.search(r"\b(step|cycle)\s*[:=]?\s*(\d+(?:/\d+)?)", text, re.I)
+                text = f"{match[1].title()} {match[2]}" if match else "Simulation running"
+            elif text.startswith("INFO "):
+                text = "Simulation running"
             short = self.compute_status_label.fontMetrics().elidedText(
                 text, Qt.ElideRight, max(240, self.compute_status_label.width()-8)
             )
@@ -4426,11 +5137,7 @@ class MainWindow(QMainWindow):
             if self.active_case_id == self.current_case:
                 self._refresh_compute_live_previews()
         if self.active_case_id == self.current_case:
-            self.refresh_postprocess_view(
-                prefer_latest=True,
-                animate=self.tabs.currentIndex() == self.post_tab_index,
-                debounce=True,
-            )
+            self.refresh_postprocess_view(prefer_latest=True, debounce=True)
 
     def update_vtk_path(self, vtk_path: str):
         state = self._active_state()
@@ -4447,11 +5154,7 @@ class MainWindow(QMainWindow):
         state["history_selection"]["Displacement"] = str(path)
         state["history_index"].pop("Displacement", None)
         if self.active_case_id == self.current_case:
-            self.refresh_postprocess_view(
-                prefer_latest=True,
-                animate=self.tabs.currentIndex() == self.post_tab_index,
-                debounce=True,
-            )
+            self.refresh_postprocess_view(prefer_latest=True, debounce=True)
 
     def update_von_mises_path(self, image_path: str):
         path = Path(image_path)
@@ -4463,11 +5166,7 @@ class MainWindow(QMainWindow):
         state["history_index"].pop("Von Mises", None)
         if self.active_case_id == self.current_case:
             self._refresh_compute_live_previews()
-            self.refresh_postprocess_view(
-                prefer_latest=True,
-                animate=self.tabs.currentIndex() == self.post_tab_index,
-                debounce=True,
-            )
+            self.refresh_postprocess_view(prefer_latest=True, debounce=True)
 
     def collect_params(self):
         params = {}
@@ -4578,6 +5277,9 @@ class MainWindow(QMainWindow):
         state["latest_vtk_path"] = ""
         state["visual_export_paths"] = {}
         state["history_index"].clear()
+        state["saved_studies"].clear()
+        state["saved_params"].clear()
+        state["frame_sources"] = {}
         state["manifest"] = None
         state["manifest_path"] = None
         state["run_id"] = None
@@ -4659,7 +5361,8 @@ class MainWindow(QMainWindow):
         self._log_reset = True
         self._current_state()["mesh_status"] = "Generating mesh…"
         self.mesh_status_label.setText(self._current_state()["mesh_status"])
-        self._show_outline(True)
+        self._show_outline(self.mesh_preview_label)
+        self.preview_title.setText("Specimen outline")
         self._start_worker("mesh", params, case, run_profile, scan_cases)
 
     def start_run(self):
@@ -4668,7 +5371,7 @@ class MainWindow(QMainWindow):
         if not case.is_ready:
             QMessageBox.warning(self, "Planned Case", "This benchmark is listed but not integrated yet.")
             return
-        if case.mesh_stage_enabled and (not state["mesh_ready"] or state["mesh_artifact_path"] is None):
+        if case.mesh_stage_enabled and (not state["mesh_ready"] or state["mesh_artifact_path"] is None or self._study_mesh_changed()):
             QMessageBox.warning(self, "Mesh Required", "Generate mesh first before running compute.")
             return
         try:
@@ -4682,7 +5385,7 @@ class MainWindow(QMainWindow):
         self._clear_case_compute_outputs(self.current_case, clear_log=True)
         self._apply_case_state_to_ui()
         state = self._current_state()
-        state["compute_status"] = f"Starting {case.display_name} compute stage..."
+        state["compute_status"] = "Preparing simulation…"
         self.compute_status_label.setText(state["compute_status"])
         self._start_worker("compute", params, case, run_profile, scan_cases)
 
@@ -4695,18 +5398,20 @@ class MainWindow(QMainWindow):
         self.worker.stop()
         self.stop_button.setEnabled(False)
 
-    def refresh_postprocess_view(self, prefer_latest: bool, animate: bool = True, debounce: bool | None = None):
+    def refresh_postprocess_view(self, prefer_latest: bool, debounce=False):
         if self.tabs.currentIndex() != self.post_tab_index:
             self._dirty_views.add("post")
             return
         self._dirty_views.discard("post")
-        use_debounce = animate if debounce is None else debounce
-        if use_debounce:
-            self._schedule_postprocess_refresh(prefer_latest=prefer_latest, animate=animate)
+        if debounce:
+            self._pending_postprocess_refresh = prefer_latest
+            if not self._postprocess_refresh_timer.isActive():
+                self._postprocess_refresh_timer.start(POSTPROCESS_REFRESH_DEBOUNCE_MS)
             return
         self._postprocess_refresh_timer.stop()
         self._pending_postprocess_refresh = None
-        self._execute_postprocess_refresh(prefer_latest=prefer_latest, animate=animate)
+        self._refresh_history_combo(prefer_latest=prefer_latest)
+        self._render_postprocess_view(self._current_postprocess_view(), self.history_combo.currentData())
 
     def export_results(self):
         if self._save_worker or not self.export_results_button.isEnabled():
@@ -4827,7 +5532,6 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._apply_responsive_layout()
         self._position_toast()
 
     def _finish_close(self):
@@ -4842,12 +5546,16 @@ class MainWindow(QMainWindow):
             self._show_toast(text, "warning")
             return
         self._closing = True
+        self._edit_timer.stop()
         self._cancel_frame_request()
         self._postprocess_refresh_timer.stop()
         self._cancel_stress_job()
         if self._save_worker:
             self._save_worker.requestInterruption()
-        if self._frame_reader or self._save_worker or self._render_worker or self.visual_export_workers:
+        self._spatial_queue.clear()
+        if self._spatial_reader:
+            self._spatial_reader.requestInterruption()
+        if self._frame_reader or self._save_worker or self._render_worker or self.visual_export_workers or self._spatial_reader:
             self.centralWidget().setEnabled(False)
             self._show_toast("Finishing background tasks…", "warning")
             event.ignore()
@@ -4872,8 +5580,17 @@ class MainWindow(QMainWindow):
             self._cancel_frame_request()
             self._postprocess_refresh_timer.stop()
             self._pending_postprocess_refresh = None
+        self._cancel_hidden_reads()
+        self.inspector.setCurrentIndex(index)
+        if index != self.post_tab_index:
+            form = self.mesh_form if index == self.mesh_tab_index else self.compute_form
+            if self._study_form is not form:
+                self._study_form.removeWidget(self.scan_editor_box)
+                form.insertWidget(0, self.scan_editor_box)
+                self._study_form = form
+                self.scan_editor_box.setVisible(bool(self._current_case_def().scan_editor_kind))
+        self._sync_stages()
         self._sync_current_page()
-        self._apply_responsive_layout()
 
 
 def main():

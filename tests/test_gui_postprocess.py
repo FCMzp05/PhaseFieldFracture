@@ -67,13 +67,11 @@ class GuiPostprocessTests(unittest.TestCase):
         self.app.processEvents()
 
     def _select_case(self, case_id: str):
-        case = gui_main.CASE_DEFINITIONS[case_id]
-        self.window.current_category = case.category_id
-        self.window._refresh_case_combo(case.category_id, preferred_case_id=case_id)
-        self.window.current_case = case_id
-        self.window._apply_case_params_to_inputs(case_id)
-        self.window._apply_case_state_to_ui()
-        self.window._set_idle_state()
+        if self.window.current_case == case_id:
+            self.window._apply_case_state_to_ui()
+            self.window._set_idle_state()
+        else:
+            self.window.navigator.setCurrentItem(self.window.case_items[case_id])
         self.app.processEvents()
 
     def _view_names(self):
@@ -153,7 +151,25 @@ class GuiPostprocessTests(unittest.TestCase):
         self._write_postprocess_manifest("sent_tension", vtk_frames=2)
         self._open_window()
         self._select_case("sent_tension")
-        self.assertEqual(self._view_names(), ["Mesh", "Damage", "Displacement", "Von Mises", "Force-Displacement Curve", "Results Summary"])
+        self.assertEqual(self._view_names(), ["Finite element mesh", "Damage", "Displacement", "Equivalent stress", "Force–displacement", "Result figures"])
+
+    def test_legacy_results_open_without_reusing_unverified_mesh(self):
+        self._write_postprocess_manifest("sent_tension", damage_frames=2)
+        self._open_window()
+        w = self.window
+        w.show()
+        self.assertFalse(w.run_button.isEnabled())
+        self.assertTrue(w.stages.button(w.post_tab_index).isEnabled())
+        w.stages.button(w.post_tab_index).click()
+        self._set_postprocess_view("Damage")
+        self.assertTrue(w.postprocess_label.has_image())
+        w._sync_view_actions()
+        self.assertFalse(w.annotations.isEnabled())
+        state = w._current_state()
+        state["frame_sources"] = {2: Path("result_SENT_onset_step0002.vtu")}
+        self.assertEqual(w._frame_source(Path("snap_SENT_0002.png")), state["frame_sources"][2])
+        self.assertIsNone(w._frame_source(Path("snap_SENT_0001.png")))
+        self.assertIsNone(w._frame_source(Path("snap_SENS_0002.png")))
 
     def test_manifest_is_loaded_lazily_per_case(self):
         self._write_postprocess_manifest("sent_tension", vtk_frames=1)
@@ -196,7 +212,7 @@ class GuiPostprocessTests(unittest.TestCase):
                 worker.run()
             self.assertIn("Generating mesh", updates[0])
             self.assertIn("62,527 elements", updates[1])
-            self.assertIn("Rendering preview", updates[-1])
+            self.assertIn("Rendering mesh", updates[-1])
             self.assertFalse(result[0][0])
 
     def test_cancel_mesh_restores_controls_and_preserves_previous_run(self):
@@ -242,7 +258,7 @@ class GuiPostprocessTests(unittest.TestCase):
                 if case_id == "tpb_fatigue" and os.name == "posix":
                     script = "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + script
                 window.generate_mesh_button.click()
-                self._wait_for_mesh(lambda: "Rendering preview" in window.mesh_status_label.text())
+                self._wait_for_mesh(lambda: "Rendering mesh" in window.mesh_status_label.text())
                 process = window.worker._process
                 self.assertTrue(window.cancel_mesh_button.isVisible())
                 self.assertTrue(window.generate_mesh_button.isHidden())
@@ -348,19 +364,19 @@ class GuiPostprocessTests(unittest.TestCase):
     def test_fatigue_case_exposes_curve_view(self):
         self._open_window()
         self._select_case("sent_elasto_plastic_fatigue")
-        self.assertEqual(self._view_names(), ["Mesh", "Damage", "Crack Growth Curve", "Results Summary"])
+        self.assertEqual(self._view_names(), ["Finite element mesh", "Damage", "Crack growth", "Result figures"])
 
     def test_scan_case_hides_curve_and_displacement_views(self):
         self._open_window()
         self._select_case("offset_double_notch_fatigue")
-        self.assertEqual(self._view_names(), ["Mesh", "Damage", "Summary Table", "Comparison Curve", "Results Summary"])
+        self.assertEqual(self._view_names(), ["Finite element mesh", "Damage", "Study summary", "Compare curves", "Result figures"])
 
     def test_visual_export_view_is_enabled_for_newly_supported_cases(self):
         self._open_window()
         supported_cases = {
-            "tpb_fatigue": ["Mesh", "Damage", "Crack Growth Curve", "Results Summary"],
-            "double_notched_monotonic": ["Mesh", "Damage", "Summary Table", "Comparison Curve", "Results Summary"],
-            "ct_elasto_plastic_fatigue": ["Mesh", "Damage", "Crack Growth Curve", "Results Summary"],
+            "tpb_fatigue": ["Finite element mesh", "Damage", "Crack growth", "Result figures"],
+            "double_notched_monotonic": ["Finite element mesh", "Damage", "Study summary", "Compare curves", "Result figures"],
+            "ct_elasto_plastic_fatigue": ["Finite element mesh", "Damage", "Crack growth", "Result figures"],
         }
         for case_id, expected_views in supported_cases.items():
             self._select_case(case_id)
@@ -405,7 +421,7 @@ class GuiPostprocessTests(unittest.TestCase):
         self.assertEqual(list(line.get_ydata()), [0.05, 0.12, 0.18])
         self.assertEqual(self.window.history_combo.count(), 1)
         self.assertEqual(self.window.history_combo.itemData(0), str(curve_csv))
-        self.assertIn(curve_csv.name, self.window.postprocess_detail_label.text())
+        self.assertIn("0.18 mm", self.window.result_metadata.text())
         self.assertEqual(str(curve_csv), self.window.postprocess_detail_label.toolTip())
 
     def test_curve_csv_columns_are_cached_in_gui(self):
@@ -433,7 +449,7 @@ class GuiPostprocessTests(unittest.TestCase):
         self.assertTrue(image.save(str(image_path)))
 
         viewer = self.window.mesh_preview_label
-        self.window._set_label_image(viewer, image_path, "Mesh preview will appear here.", animate=False)
+        viewer.set_image(image_path, "Mesh preview")
         viewer.show_actual_size()
         self._flush_events()
 
@@ -462,7 +478,7 @@ class GuiPostprocessTests(unittest.TestCase):
         self.assertTrue(image.save(str(image_path)))
 
         viewer = self.window.mesh_preview_label
-        self.window._set_label_image(viewer, image_path, "Mesh preview will appear here.", animate=False)
+        viewer.set_image(image_path, "Mesh preview")
         viewer.show_actual_size()
         self._flush_events()
 
@@ -496,7 +512,7 @@ class GuiPostprocessTests(unittest.TestCase):
 
         viewer = self.window.mesh_preview_label
         with mock.patch.object(self.window, "_animations_enabled", return_value=True):
-            self.window._set_label_image(viewer, image_path, "Mesh preview will appear here.", animate=True)
+            viewer.set_image(image_path, "Mesh preview")
             self._flush_events()
 
         self.assertFalse(isinstance(viewer.graphicsEffect(), QGraphicsOpacityEffect))
@@ -518,7 +534,7 @@ class GuiPostprocessTests(unittest.TestCase):
         self.assertTrue(image.save(str(image_path)))
 
         viewer = self.window.mesh_preview_label
-        self.window._set_label_image(viewer, image_path, "Mesh preview will appear here.", animate=False)
+        viewer.set_image(image_path, "Mesh preview")
         viewer.show_actual_size()
         self._flush_events()
 
@@ -629,7 +645,8 @@ class GuiPostprocessTests(unittest.TestCase):
 
         self.assertEqual(self.window.history_combo.currentIndex(), 1)
         self.assertTrue(str(self.window.history_combo.currentData()).endswith("snap_SENT_0002.png"))
-        self.assertIn("snap_SENT_0002.png", self.window.postprocess_detail_label.text())
+        self.assertIn("snap_SENT_0002.png", self.window.postprocess_detail_label.toolTip())
+        self.assertEqual(self.window.history_combo.currentText(), "Damage at step 2")
 
     def test_postprocess_von_mises_timeline_slider_tracks_generated_frames(self):
         self._write_postprocess_manifest("sent_tension", vtk_frames=3)
@@ -660,7 +677,8 @@ class GuiPostprocessTests(unittest.TestCase):
 
             self.assertEqual(self.window.history_combo.currentIndex(), 1)
             self.assertTrue(str(self.window.history_combo.currentData()).endswith("von_mises_0002.png"))
-            self.assertIn("von_mises_0002.png", self.window.postprocess_detail_label.text())
+            self.assertIn("von_mises_0002.png", self.window.postprocess_detail_label.toolTip())
+            self.assertEqual(self.window.history_combo.currentText(), "Equivalent stress at step 2")
 
     def test_mesh_view_does_not_show_postprocess_timeline(self):
         self._write_postprocess_manifest("sent_tension")
@@ -722,7 +740,8 @@ class GuiPostprocessTests(unittest.TestCase):
         self.assertLessEqual(viewer.image_label.height(), viewer.scroll_area.viewport().height())
         self.assertLessEqual(viewer.image_label.width(), viewer.scroll_area.viewport().width())
         self.assertFalse(self.window.vtk_label.isVisible())
-        self.assertEqual(self.window.postprocess_detail_label.text(), f"Results Summary: {export_path.name}")
+        self.assertEqual(self.window.postprocess_detail_label.text(), "Field comparison")
+        self.assertIn(export_path.name, self.window.postprocess_detail_label.toolTip())
         self.assertFalse(self.window.postprocess_timeline_stack.isVisible())
 
     def test_protocol_visual_export_adds_displacement_panel(self):
@@ -814,31 +833,38 @@ class GuiPostprocessTests(unittest.TestCase):
         self.assertEqual(w.inspector.width(), width)
         self.assertFalse(w.curve_canvas.axes.get_visible())
         self.assertFalse(w.compute_curve_card.isVisible())
-        self.assertFalse(w.compute_preview_row.isVisible())
-        self.assertTrue(w.compute_outline.isVisible() or w.compute_mesh.isVisible())
+        self.assertFalse(w.field_bar.isVisible())
+        self.assertTrue(w.compute_mesh.isVisible())
+        self.assertIsNotNone(w.compute_mesh.image_label.drawing)
         self.assertTrue(w.run_button.isVisible())
-        self.assertTrue(w.stop_button.isVisible())
+        self.assertFalse(w.stop_button.isVisible())
         self.assertFalse(w.compute_left_scroll.isAncestorOf(w.run_button))
         self.assertFalse(w.log_box.isVisible())
         w.log_toggle.click()
         self.assertTrue(w.log_box.isVisible())
-        w.inspector_toggle.click()
-        self.assertFalse(w.inspector.isVisible())
-        w.inspector_toggle.click()
+        w.stages.button(w.post_tab_index).click()
         self.assertTrue(w.inspector.isVisible())
+        self.assertEqual(w.inspector.width(), width)
+        self.assertTrue(w.export_results_button.isVisible())
+        self.assertFalse(w.navigator.itemsExpandable())
+        self.assertTrue(all(w.navigator.topLevelItem(i).isExpanded() for i in range(4)))
 
-    def test_disclosure_keyboard_keeps_values_and_hides_inapplicable_rows(self):
+    def test_advanced_keyboard_keeps_values_and_hides_inapplicable_rows(self):
         self._open_window()
         w = self.window
         w.show()
+        w.tabs.setTabEnabled(w.compute_tab_index, True)
+        w.tabs.setCurrentIndex(w.compute_tab_index)
         self._flush_events()
-        button = w.mesh_inspector.findChildren(gui_main.DisclosureButton)[0]
-        original = w.inputs["W"].text()
-        QTest.keyClick(button, Qt.Key_Left)
-        self.assertFalse(w.inputs["W"].isVisible())
+        button = w.compute_inspector.findChildren(gui_main.DisclosureButton)[0]
+        self.assertEqual(button.text(), "Advanced")
+        original = w.inputs["eta_k"].text()
+        self.assertFalse(w.inputs["eta_k"].isVisible())
         QTest.keyClick(button, Qt.Key_Space)
-        self.assertTrue(w.inputs["W"].isVisible())
-        self.assertEqual(w.inputs["W"].text(), original)
+        self.assertTrue(w.inputs["eta_k"].isVisible())
+        QTest.keyClick(button, Qt.Key_Left)
+        self.assertFalse(w.inputs["eta_k"].isVisible())
+        self.assertEqual(w.inputs["eta_k"].text(), original)
         self._select_case("tpb_fatigue")
         self.assertFalse(w.inputs["W"].isVisible())
         self.assertTrue(w.inputs["hfc"].isVisible())
@@ -856,8 +882,8 @@ class GuiPostprocessTests(unittest.TestCase):
         self.assertFalse(self.window.curve_surface.isHidden())
         self.assertTrue(self.window.curve_toggle_button.isChecked())
         self.assertFalse(self.window.keep_cache_action.isChecked())
-        self.assertEqual(self.window.keep_cache_action.text(), "Keep Temp Cache")
-        self.assertEqual(self.window.more_button.text(), "Settings")
+        self.assertEqual(self.window.keep_cache_action.text(), "Keep previous results")
+        self.assertEqual(self.window.more_button.accessibleName(), "Settings")
         self.assertIn(self.window.keep_cache_action, self.window.more_button.menu().actions())
 
     def test_default_close_purges_transient_results(self):
@@ -888,8 +914,8 @@ class GuiPostprocessTests(unittest.TestCase):
         self.assertTrue(self.window.keep_transient_results)
         self.assertTrue(gui_main.load_transient_cache_preference())
         self.assertTrue(self.window.keep_cache_action.isChecked())
-        self.assertEqual(self.window.keep_cache_action.text(), "Keep Temp Cache")
-        self.assertEqual(self.window.more_button.text(), "Settings")
+        self.assertEqual(self.window.keep_cache_action.text(), "Keep previous results")
+        self.assertEqual(self.window.more_button.accessibleName(), "Settings")
 
         self.window.close()
         self.app.processEvents()
@@ -901,9 +927,9 @@ class GuiPostprocessTests(unittest.TestCase):
         self._open_window()
         self.assertTrue(self.window.keep_transient_results)
         self.assertTrue(self.window.keep_cache_action.isChecked())
-        self.assertEqual(self.window.keep_cache_action.text(), "Keep Temp Cache")
+        self.assertEqual(self.window.keep_cache_action.text(), "Keep previous results")
 
-    def test_compute_live_preview_panel_shows_damage_and_displacement(self):
+    def test_compute_switches_between_damage_and_stress(self):
         self._open_window()
         self.window.resize(1280, 900)
         self.window.show()
@@ -930,20 +956,18 @@ class GuiPostprocessTests(unittest.TestCase):
         self.window._flush_live_curve_refresh()
         self.app.processEvents()
 
-        self.assertIsNotNone(self.window.damage_label.image_label.pixmap())
-        self.assertFalse(self.window.damage_label.image_label.pixmap().isNull())
-        self.assertIsNotNone(self.window.displacement_label.image_label.pixmap())
-        self.assertFalse(self.window.displacement_label.image_label.pixmap().isNull())
-        self.assertFalse(self.window.compute_damage_card.isHidden())
-        self.assertFalse(self.window.compute_displacement_card.isHidden())
-        self.assertEqual(self.window.damage_label.scroll_area.horizontalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
-        self.assertEqual(self.window.damage_label.scroll_area.verticalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
-        self.assertEqual(self.window.displacement_label.scroll_area.horizontalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
-        self.assertEqual(self.window.displacement_label.scroll_area.verticalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
-        self.assertFalse(self.window.damage_label.scroll_area.horizontalScrollBar().isVisible())
-        self.assertFalse(self.window.damage_label.scroll_area.verticalScrollBar().isVisible())
-        self.assertFalse(self.window.displacement_label.scroll_area.horizontalScrollBar().isVisible())
-        self.assertFalse(self.window.displacement_label.scroll_area.verticalScrollBar().isVisible())
+        viewer = self.window.compute_mesh
+        self.assertTrue(self.window.field_bar.isVisible())
+        self.assertEqual(viewer._image_version[0], damage_path)
+        self.assertFalse(viewer.image_label.pixmap().isNull())
+        self.window.field_selector.button(1).click()
+        self._flush_events()
+        self.assertEqual(viewer._image_version[0], von_mises_path)
+        self.assertFalse(viewer.image_label.pixmap().isNull())
+        self.assertFalse(viewer.scroll_area.horizontalScrollBar().isVisible())
+        self.assertFalse(viewer.scroll_area.verticalScrollBar().isVisible())
+        self.window.field_selector.button(0).click()
+        self.assertEqual(viewer._image_version[0], damage_path)
 
         self.window.curve_toggle_button.click()
         self.app.processEvents()
@@ -1092,7 +1116,7 @@ class GuiPostprocessTests(unittest.TestCase):
                 w.update_step(i, i * 0.5, 0.0, i)
                 w.append_log(f"line {i}")
             w._flush_live_curve_refresh()
-            w.refresh_postprocess_view(True, animate=False)
+            w.refresh_postprocess_view(True)
             self.assertFalse(draw.called or render.called)
             self.assertFalse(w.log_box.toPlainText())
             w.tabs.setCurrentIndex(w.compute_tab_index)
@@ -1176,9 +1200,9 @@ class GuiPostprocessTests(unittest.TestCase):
         self.window.tabs.setTabEnabled(self.window.post_tab_index, True)
         self.window.tabs.setCurrentIndex(self.window.post_tab_index)
         with mock.patch.object(self.window, "_render_postprocess_view") as render_mock:
-            self.window.refresh_postprocess_view(prefer_latest=True, animate=False, debounce=True)
-            self.window.refresh_postprocess_view(prefer_latest=True, animate=False, debounce=True)
-            self.window.refresh_postprocess_view(prefer_latest=True, animate=False, debounce=True)
+            self.window.refresh_postprocess_view(prefer_latest=True, debounce=True)
+            self.window.refresh_postprocess_view(prefer_latest=True, debounce=True)
+            self.window.refresh_postprocess_view(prefer_latest=True, debounce=True)
 
             self.assertEqual(render_mock.call_count, 0)
             QTest.qWait(gui_main.POSTPROCESS_REFRESH_DEBOUNCE_MS + 30)
