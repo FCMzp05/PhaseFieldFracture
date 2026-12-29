@@ -18,12 +18,29 @@ The [gallery](../README.md#benchmarks) preserves each specimen’s aspect ratio 
 | Flat grooved | Step 95, top displacement 0.190 mm | H/E = 0.10, displacement increment 0.002 mm, preview mesh with `h_fine = 0.25` mm |
 | Three-point bending | Cycle 1,500 | Peak displacement 0.0125 mm, R = 0, `hf = 0.006` mm, `hfc = 0.0003` mm at the notch tip |
 | Offset notches | Cycle 217, aligned | Both tips start at y = 25 mm. Peak displacement 0.05 mm, R = 0.10, `h_band = 0.05` mm |
-| CT Fatigue | Block 87, representing 870,000 cycles | Peak force 25 kN, R = 0.10, 20 load steps per represented cycle, fixed jump of 10,000 cycles, preview mesh with `h_fine = 0.4` mm |
+| [CT Fatigue](#ct-gallery-run) | Cycle 16,000 | Integrated peak force 49.68 kN per pin, R = 0.10, 20 load steps per representative cycle, fixed jump of 100 cycles, `h_fine = 0.2` mm |
 | SENT Fatigue | Cycle 598 | Peak displacement 0.001 mm, R = 0 |
 
 The flat-grooved, bending, aligned-notch and CT panels were computed with a separate local implementation using linear triangular elements. The bending run continued beyond the default 400 cycles. By cycle 1,500 the crack had grown 1.129 mm from the initial notch. In the aligned plate, the horizontal gap fell from 13.00 to 3.05 mm. The cracks were still separate at cycle 217. Both measurements use nodes with damage d ≥ 0.95 connected to the initial notch tips.
 
-The CT illustration uses a larger fixed jump and a coarser mesh than the [default CT run](#ct-fatigue). Its 87 blocks show the crack path. The represented cycle count should not be used to estimate fatigue life.
+### CT gallery run
+
+[Crack growth history (CSV)](assets/ct-fatigue.csv) · [Damage fields (VTU)](assets/ct-fatigue.vtu)
+
+The gallery shows a separate calculation using the loading and damage conventions of the [original CT script](https://github.com/FCMzp05/PhaseFieldFracture/blob/b93569355b63f1f9d0ffbd73a3e38cda07f35223/BenchmarkCases_Organized/PlasticFatigue/PlasticFatigue_CT.jl). It illustrates the crack path. It does not validate fatigue life under the 25 kN load stated in Section 4.4.1.
+
+The original script divides the nominal force of 25 kN by the 25 mm thickness and the half-circumference of a 5 mm radius pin. Applying that traction around the full 31.21445 mm meshed perimeter gives **49.68 kN per pin**. The [default script](#ct-fatigue) normalizes by the full mesh perimeter and gives 25 kN per pin.
+
+The gallery calculation uses the Table 8 material values, a 14 mm initial notch, 0.4 mm length scale and 22,924 linear triangles. It uses the archived frozen flow direction, a residual stiffness of 0.0001 and a maximum of ten Picard iterations per load substep, stopping early for unchanged plastic strains. A second horizontal restraint eliminates rigid rotation. The phase field is updated at each load level. The fatigue factor is `(alpha_T / (alpha_bar + alpha_T))^2`, and the phase-field driving term includes plastic work. The default model uses thresholded degradation and elastic driving.
+
+The CSV reports the furthest node with damage at least 0.5 connected to the notch through damaged mesh edges. Extension is measured from the initial tip. In ParaView, select the following point fields on a fixed scale from 0 to 1.
+
+| Cycle | Field | Crack extension (mm) |
+| ---: | :--- | ---: |
+| 4,000 | `d_04000` | 0.523 |
+| 8,000 | `d_08000` | 2.567 |
+| 12,000 | `d_12000` | 5.858 |
+| 16,000 | `d` | 14.519 |
 
 ## Elastic fracture
 

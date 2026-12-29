@@ -74,10 +74,10 @@ All eight panels show damage on the same Turbo scale, from 0 for intact material
 | [Flat grooved](BenchmarkCases_Organized/PlasticFracture/PlasticFracture_FlatGrooved.jl) | Effect of isotropic hardening on fracture | Step 95, 0.190 mm, H/E = 0.10 | Figs. 7–9 |
 | [Three-point bending](BenchmarkCases_Organized/ElasticFatigue/ElasticFatigue_TPB_AT1.jl) | Fatigue crack growth in a notched beam | Cycle 1,500 | Fig. 11 |
 | [Offset notches](BenchmarkCases_Organized/ElasticFatigue/ElasticFatigue_OffsetDoubleNotch.jl) | Growth of two opposing fatigue cracks | Aligned, cycle 217 | Fig. 12 |
-| [CT Fatigue](BenchmarkCases_Organized/PlasticFatigue/PlasticFatigue_CT.jl) | Cyclic loading of GH4169 at 550 °C | Block 87, 10,000 cycles per block | Fig. 13 |
+| [CT Fatigue](BenchmarkCases_Organized/PlasticFatigue/PlasticFatigue_CT.jl) | Cyclic loading of GH4169 at 550 °C | Cycle 16,000, gallery run | Fig. 13 |
 | [SENT Fatigue](BenchmarkCases_Organized/PlasticFatigue/PlasticFatigue_SENT.jl) | Crack extension under cyclic plastic deformation | Cycle 598 | Figs. 14–15 |
 
-The CT panel uses a larger cycle jump to illustrate crack growth. See the [benchmark guide](docs/benchmarks.md#ct-fatigue) for the default loading history and output files.
+The CT gallery run uses 100 cycles per block and reaches 14.52 mm of crack extension. Its integrated peak load is **49.68 kN per pin**. The [default CT model](docs/benchmarks.md#ct-fatigue) applies 25 kN per pin. See the [gallery settings and data](docs/benchmarks.md#ct-gallery-run) for the difference.
 
 ## Computational framework
 
