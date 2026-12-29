@@ -1,4 +1,6 @@
 #!/usr/bin/env julia
+# Offset double-notch fatigue with the Mandal AT1 model, Zhang et al. (2026), §4.3.2.
+# Lengths in mm, stresses in GPa and Gc in kN/mm.
 
 using Gmsh: gmsh
 using Gridap
@@ -13,7 +15,6 @@ using LinearAlgebra
 using Statistics
 using Printf
 using DelimitedFiles
-using LineSearches: BackTracking
 ENV["GKSwstype"] = "100"
 using Plots
 gr(show=false)
@@ -31,34 +32,11 @@ default(
 include(joinpath(@__DIR__, "..", "_gui_runtime_override.jl"))
 using .GuiRuntimeOverride
 
-const GUI_RUNTIME = load_runtime_override(ARGS)
+const GUI_RUNTIME = load_runtime_override(ARGS, "offset_double_notch_fatigue")
 const GUI_PARAMS = runtime_params(GUI_RUNTIME)
 const GUI_RUN_MODE = get_string(GUI_RUNTIME, "run_mode", "compute")
 
-# ============================================================================
-# Offset double-notch brittle fatigue benchmark
-#
-# Purpose
-#   Elastic fatigue of a tall rectangular plate with two slightly offset
-#   edge precracks. The goal is to observe crack coalescence.
-#
-# Model
-#   - AT1 phase-field with the same length-scale-insensitive degradation
-#     model used in the TPB benchmark script
-#   - same elastic constants / fatigue threshold / constitutive update as
-#     `TPB_lengthscaleinsens_Rscan.jl`
-#   - displacement-controlled cyclic loading at the top edge
-#
-# Study
-#   - single loading amplitude
-#   - scan three notch-offset geometries:
-#       aligned / current / larger offset
-#   - write per-case CSV + process VTU + final VTU/PNG
-# ============================================================================
-
-# ============================================================================
-# Geometry
-# ============================================================================
+# Plate and notch dimensions in mm.
 const W = 18.0
 const H = 50.0
 const A_LEFT = 2.5
@@ -72,12 +50,12 @@ const OFFSET_CASES_DEFAULT = [
 function load_offset_cases()
     raw_cases = get(GUI_RUNTIME, "scan_cases", nothing)
     raw_cases === nothing && return [(label, y_left, y_right) for (label, y_left, y_right) in OFFSET_CASES_DEFAULT]
-    raw_cases isa Vector{Any} || error("scan_cases must be an array of objects")
+    raw_cases isa AbstractVector || error("scan_cases must be an array of objects")
     isempty(raw_cases) && error("scan_cases must contain at least one case")
     cases = Tuple{String,Float64,Float64}[]
     for (index, raw_case) in enumerate(raw_cases)
         raw_case isa Dict{String,Any} || error("scan_cases[$index] must be an object")
-        label = strip(get_string(raw_case, "label", ""))
+        label = String(strip(get_string(raw_case, "label", "")))
         isempty(label) && error("scan_cases[$index].label cannot be empty")
         y_left = get_float(raw_case, "y_left_mm", NaN)
         y_right = get_float(raw_case, "y_right_mm", NaN)
@@ -90,158 +68,221 @@ end
 
 const OFFSET_CASES = load_offset_cases()
 
-# ============================================================================
-# Material / phase-field
-# ============================================================================
+# Elastic constants and AT1 fracture parameters in the kN–mm system.
 const E_mat = get_float(GUI_PARAMS, "E_mat", 20.8)
 const ν_mat = get_float(GUI_PARAMS, "nu_mat", 0.30)
 const Gc = get_float(GUI_PARAMS, "Gc", 5e-4)
 const ls = get_float(GUI_PARAMS, "ls", 0.10)
 const l0 = ls
-const η_k = 1e-15
 
+# Mandal strength calibration and fatigue threshold. The initial history is zero.
 const σc = 0.2
 const m = 3 * E_mat * Gc / (4 * ls * σc^2)
 const ψ_Crit = σc^2 / (2 * E_mat)
 const kf = 0.5
 const αT = ψ_Crit / kf
 
-# ============================================================================
-# Loading
-# ============================================================================
-const U_MAX = get_float(GUI_PARAMS, "U_MAX", 0.05)   # mm
+const U_MAX = get_float(GUI_PARAMS, "U_MAX", 0.05)
 const R_RATIO = get_float(GUI_PARAMS, "R_RATIO", 0.10)
-const MAX_CYCLES = get_int(GUI_PARAMS, "MAX_CYCLES", 1500)
+const MAX_CYCLES = get_int(GUI_PARAMS, "MAX_CYCLES", 400)
 const N_STEPS_PER_CYCLE = get_int(GUI_PARAMS, "N_STEPS_PER_CYCLE", 8)
 
-# ============================================================================
-# Mesh
-# x full-span, y only a central band covering both notches and the ligament
-# ============================================================================
 const h_coarse = get_float(GUI_PARAMS, "h_coarse", 3.0)
-const h_band = get_float(GUI_PARAMS, "h_band", 0.15)
+const h_band = get_float(GUI_PARAMS, "h_band", ls/2)
+h_band <= h_coarse || error("h_band cannot exceed h_coarse")
 const PRECRACK_HALF_WIDTH = 0.5 * h_band
 const REFINE_XMIN = 0.0
 const REFINE_XMAX = W
 const BAND_MARGIN_Y = get_float(GUI_PARAMS, "BAND_MARGIN_Y", 3.0)
-# ============================================================================
-# Output / stopping
-# ============================================================================
 const OUTPUT_DIR = runtime_output_dir(GUI_RUNTIME, "results_ElasticFatigue_OffsetDoubleNotch")
 const D_CRACK = 0.95
-const D_THROUGH = 0.995
-const COALESCE_TOL = max(0.5 * l0, 0.05)
 const STAGNATION_WINDOW = 20
 const STAGNATION_GAP_TOL = 0.02
 const VTK_BRIDGE_LEVELS = [0.20, 0.50, 0.80, 1.00]
 const PNG_DPI = 180
 
-# ============================================================================
-# Constitutive / fatigue helpers aligned with TPB_lengthscaleinsens_Rscan
-# ============================================================================
-function ElasFourthOrderConstTensor(E, ν, PlanarState)
-    if PlanarState == 1
-        C1111 = E / (1 - ν * ν)
-        C1122 = (ν * E) / (1 - ν * ν)
-        C1112 = 0.0
-        C2222 = E / (1 - ν * ν)
-        C2212 = 0.0
-        C1212 = E / (2 * (1 + ν))
-    elseif PlanarState == 2
-        C1111 = (E * (1 - ν * ν)) / ((1 + ν) * (1 - ν - 2 * ν * ν))
-        C1122 = (ν * E) / (1 - ν - 2 * ν * ν)
-        C1112 = 0.0
-        C2222 = (E * (1 - ν)) / (1 - ν - 2 * ν * ν)
-        C2212 = 0.0
-        C1212 = E / (2 * (1 + ν))
-    else
-        error("Unsupported planar state")
+# Plane strain constrains total ε33, not the plastic or elastic parts.
+@inline function amor_energy(e, λ, G, e33=0.0)
+    t = e[1,1] + e[2,2] + e33
+    m = t / 3
+    dev2 = (e[1,1]-m)^2 + (e[2,2]-m)^2 + (e33-m)^2 + 2 * e[1,2]^2
+    return (λ + 2G/3) * max(t, 0.0)^2 / 2 + G * dev2
+end
+
+# Table A.2 uses effective stress. The hydrostatic part cancels in Eq. (21).
+@inline function effective_mises(e, G, e33=0.0)
+    x, y = e[1,1], e[2,2]
+    return G * sqrt(2 * ((x-y)^2 + (y-e33)^2 + (e33-x)^2 + 6*e[1,2]^2))
+end
+
+# Start from an equilibrated minimum. Count the peak and the return to minimum once.
+function cycle_levels(peak, ratio, steps)
+    isfinite(peak) && peak > 0 && 0 <= ratio < 1 ||
+        throw(ArgumentError("Expected a positive peak and 0 ≤ R < 1"))
+    steps >= 2 && iseven(steps) ||
+        throw(ArgumentError("The cycle needs an even number of substeps ≥ 2"))
+    up = range(peak*ratio, peak; length=steps÷2+1)
+    return vcat(up[2:end], up[end-1:-1:1])
+end
+
+@inline function fatigue_factor(α, threshold)
+    isfinite(α) && α >= 0 && isfinite(threshold) && threshold > 0 ||
+        throw(DomainError((α,threshold), "Invalid fatigue history or threshold"))
+    α <= threshold ? 1.0 : (2threshold / (α + threshold))^2
+end
+
+# Gridap writes the returned states into the leading arguments of update_state!.
+# All state fields must refer to the very same quadrature points.
+function fatigue_state(dΩ)
+    points = get_cell_points(dΩ)
+    (;points, previous=CellState(0.0,points), increment=CellState(0.0,points),
+      accumulated=CellState(0.0,points), factor=CellState(1.0,points))
+end
+
+# Eqs. (28)–(31). Preload sets the reference without adding to the cycle range.
+function observe_fatigue!(history, instant; preload=false)
+    function observe(previous,increment,current)
+        change = preload ? 0.0 : max(current-previous,0.0)
+        return true, current, increment + change
     end
-    return SymFourthOrderTensorValue(C1111, C1112, C1122,
-                                     C1112, C1212, C2212,
-                                     C1122, C2212, C2222)
+    update_state!(observe,history.previous,history.increment,instant)
 end
 
-const C_mat = ElasFourthOrderConstTensor(E_mat, ν_mat, 2)
-const I2 = SymTensorValue{2,Float64}(1.0, 0.0, 1.0)
-const I4 = I2 ⊗ I2
-const I4_sym = one(SymFourthOrderTensorValue{2,Float64})
-const P_vol = 0.5 * I4
-const P_dev = I4_sym - P_vol
-const ε_op = symmetric_gradient
-
-degDer(ϕ) = (m * ϕ) / (0.25 * m^2 * ϕ^4 - 0.5 * m^2 * ϕ^2 + 0.25 * m^2 -
-                        m * ϕ^4 + m * ϕ^2 + ϕ^4)
-
-phase_degradation(s) = (s^2) / (s^2 + m * (1 - s) * (0.5 + 0.5 * s))
-
-function σfun(ε_total, ε_prev, s_prev)
-    σ_elas = C_mat ⊙ ε_total
-    gs = phase_degradation(s_prev)
-    if tr(ε_prev) >= 0
-        σ = gs * σ_elas
-    else
-        σ = gs * (P_dev ⊙ σ_elas) + (P_vol ⊙ σ_elas)
+function commit_cycle!(history, jump, threshold)
+    jump > 0 || throw(ArgumentError("Cycle jump must be positive"))
+    function commit(accumulated,increment,factor)
+        total = accumulated + jump * increment
+        return true, total, 0.0, fatigue_factor(total,threshold)
     end
-    return σ
+    update_state!(commit,history.accumulated,history.increment,history.factor)
 end
 
-function ψPos(ε_in, Fdg)
-    σ_elas = C_mat ⊙ ε_in
-    if tr(ε_in) >= 0
-        return 0.5 * (ε_in ⊙ σ_elas) / Fdg
-    else
-        return 0.5 * ((P_dev ⊙ σ_elas) ⊙ (P_dev ⊙ ε_in)) / Fdg
+# Map scalar P1 DOF ids to physical points through the cell-local numbering.
+# The four fatigue problems impose no Dirichlet data on the phase field.
+function crack_graph(Ω, V)
+    cells = get_cell_dof_ids(V)
+    coords = get_cell_coordinates(Ω)
+    n = num_free_dofs(V)
+    xy = Vector{NTuple{2,Float64}}(undef,n)
+    neighbours = [Int[] for _ in 1:n]
+    for c in eachindex(cells)
+        ids, points = cells[c], coords[c]
+        length(ids) == length(points) == 3 || error("Expected scalar P1 triangles")
+        for (node,point) in zip(ids,points)
+            xy[node] = (point[1],point[2])
+            for other in ids
+                node == other || push!(neighbours[node],other)
+            end
+        end
     end
+    foreach(unique!,neighbours)
+    return (;xy,neighbours)
 end
 
-function ψPosOrg(ε_in)
-    σ_elas = C_mat ⊙ ε_in
-    if tr(ε_in) >= 0
-        return 0.5 * (ε_in ⊙ σ_elas)
-    else
-        return 0.5 * ((P_dev ⊙ σ_elas) ⊙ (P_dev ⊙ ε_in))
+function notch_node(graph, x, y)
+    id = argmin(i->hypot(graph.xy[i][1]-x,graph.xy[i][2]-y),eachindex(graph.xy))
+    point = graph.xy[id]
+    hypot(point[1]-x,point[2]-y) < 1e-7 || error("No mesh node at the notch tip")
+    id
+end
+
+# Follow only thresholded nodes connected to the initial notch through P1 edges.
+function connected_front(graph,damage,root,threshold; axis=1, direction=1)
+    seen = falses(length(damage))
+    damage[root] >= threshold || return graph.xy[root],seen
+    seen[root] = true
+    queue = [root]
+    front = root
+    for i in queue
+        if direction * (graph.xy[i][axis] - graph.xy[front][axis]) > 0
+            front = i
+        end
+        for j in graph.neighbours[i]
+            if !seen[j] && damage[j] >= threshold
+                push!(queue,j)
+                seen[j] = true
+            end
+        end
     end
+    return graph.xy[front],seen
 end
 
-function new_EnergyState(ψPlusPrev_in, ψhPos_in)
-    ψPlus_in = ψhPos_in
-    ψPlus_out = ψPlus_in >= ψPlusPrev_in ? ψPlus_in : ψPlusPrev_in
-    return true, ψPlus_out
+# The AT1 unknown s = 1 − d equals one in intact material.
+const η_residual = 1e-10
+const shear_modulus = E_mat / (2*(1+ν_mat))
+const lame_first = E_mat*ν_mat / ((1+ν_mat)*(1-2ν_mat))
+const C_mat = SymFourthOrderTensorValue(
+    lame_first + 2shear_modulus, 0.0, lame_first,
+    0.0, shear_modulus, 0.0,
+    lame_first, 0.0, lame_first + 2shear_modulus)
+
+function phase_degradation(s)
+    s^2 / (m/2 + (1-m/2)*s^2) + η_residual
 end
 
-FatigueDegrad(αb) = @. ifelse(αb >= αT, ((2 * αT) / (αb + αT))^2, 1.0)
-
-function FatiguehistoryVariable(ψhPos_in, αPrev, αbPrev)
-    α = ψhPos_in
-    αb = α >= αPrev ? αbPrev + abs(α - αPrev) : αbPrev
-    return αb
+function mandal_derivative(s)
+    m*s / (m/2 + (1-m/2)*s^2)^2
 end
 
-αNC(s_in, ψhPos_in) = phase_degradation(s_in) * ψhPos_in
+function mandal_curvature(s)
+    b = m/2
+    a = 1-b
+    m * (b - 3a*s^2) / (b+a*s^2)^3
+end
 
-function cycle_displacements(umax::Float64)
-    umin = R_RATIO * umax
-    branch = N_STEPS_PER_CYCLE ÷ 4
-    vals = Float64[]
-    append!(vals, range(umin, umax, length=branch + 1)[2:end])
-    append!(vals, range(umax, umin, length=branch + 1)[2:end])
-    append!(vals, range(umin, 0.0, length=branch + 1)[2:end])
-    append!(vals, range(0.0, umin, length=branch + 1)[2:end])
-    return vals
+@inline sigmaeq(e) = effective_mises(e, shear_modulus)
+
+function elastic_fatigue_displacement(s, trial, test, dΩ)
+    a(u,v) = ∫((phase_degradation ∘ s) *
+        ((C_mat ⊙ symmetric_gradient(u)) ⊙ symmetric_gradient(v))) * dΩ
+    b(v) = ∫(VectorValue(0.0,0.0) ⋅ v) * dΩ
+    solve(AffineFEOperator(a,b,trial,test))
+end
+
+@inline elastic_fatigue_energy(e) = amor_energy(e,lame_first,shear_modulus)
+
+function observe_elastic!(H, history, s, u; preload=false)
+    energy = elastic_fatigue_energy ∘ symmetric_gradient(u)
+    update_state!((old,value)->(true,max(old,value)),H,energy)
+    observe_fatigue!(history,(phase_degradation ∘ s)*energy;preload)
+end
+
+# Constrained Newton solve of Eq. (16) with the rational Mandal g.
+# The local and gradient terms both carry f. Intact material at low
+# energy stays on the upper bound, without an artificial history floor.
+function solve_at1(previous, H, f, V, U, dΩ)
+    upper = get_free_dof_values(previous)
+    x = copy(upper)
+    for iteration in 1:80
+        current = FEFunction(U,x)
+        gp = mandal_derivative ∘ current
+        gpp = mandal_curvature ∘ current
+        a(s,q) = ∫((3Gc*ls/4)*f*(∇(s) ⋅ ∇(q)) + gpp*H*s*q) * dΩ
+        b(q) = ∫(((3Gc/(8ls))*f + (gpp*current-gp)*H)*q) * dΩ
+        op = AffineFEOperator(a,b,U,V)
+        A, rhs = get_matrix(op), get_vector(op)
+        residual = A*x - rhs
+        scale = diag(A)
+        all(isfinite,residual) && all(>(0),scale) ||
+            error("Invalid AT1 tangent or residual. Check material parameters.")
+        projected = clamp.(x .- residual ./ scale,0.0,upper)
+        maximum(abs,projected-x) < 1e-9 && return current
+        free = findall(i->(x[i]>0 || residual[i]<0) &&
+                          (x[i]<upper[i] || residual[i]>0),eachindex(x))
+        step = A[free,free] \ residual[free]
+        x[free] .= clamp.(x[free] .- step,0.0,upper[free])
+    end
+    error("AT1 phase solve did not converge")
 end
 
 function project_field(q, model, dΩ, order)
     reffe = ReferenceFE(lagrangian, Float64, order)
-    V = FESpace(model, reffe, conformity = :L2)
-    a(u, v) = ∫(u * v) * dΩ
-    b(v) = ∫(v * q) * dΩ
-    return solve(AffineFEOperator(a, b, V, V))
+    V = FESpace(model, reffe, conformity=:L2)
+    a(u,v) = ∫(u*v) * dΩ
+    b(v) = ∫(v*q) * dΩ
+    solve(AffineFEOperator(a,b,V,V))
 end
 
-# ============================================================================
-# Mesh
-# ============================================================================
 function create_mesh(case_dir::String, y_left::Float64, y_right::Float64)
     mkpath(case_dir)
     mesh_file = joinpath(case_dir, "mesh_offset_double_notch.msh")
@@ -257,7 +298,7 @@ function create_mesh(case_dir::String, y_left::Float64, y_right::Float64)
     gmsh.model.add("OffsetDoubleNotchFatigue")
 
     ch = PRECRACK_HALF_WIDTH
-    # outer rectangle + right slit + left slit
+    all(y -> ch < y < H-ch, (y_left,y_right)) || error("Notches must lie inside the plate")
     gmsh.model.geo.addPoint(0.0, 0.0, 0.0, h_coarse, 1)
     gmsh.model.geo.addPoint(W, 0.0, 0.0, h_coarse, 2)
     gmsh.model.geo.addPoint(W, y_right - ch, 0.0, h_coarse, 3)
@@ -290,8 +331,8 @@ function create_mesh(case_dir::String, y_left::Float64, y_right::Float64)
 
     gmsh.model.geo.addCurveLoop([1,2,3,4,5,6,7,8,9,10,11,12,13,14], 1)
     gmsh.model.geo.addPlaneSurface([1], 1)
-    gmsh.model.geo.synchronize()
 
+    gmsh.model.geo.synchronize()
     gmsh.model.addPhysicalGroup(2, [1], 1)
     gmsh.model.setPhysicalName(2, 1, "Domain")
     gmsh.model.addPhysicalGroup(1, [1], 1)
@@ -307,7 +348,6 @@ function create_mesh(case_dir::String, y_left::Float64, y_right::Float64)
     root_right_y = y_right
     y_band_min = max(0.0, min(y_left, y_right) - BAND_MARGIN_Y)
     y_band_max = min(H, max(y_left, y_right) + BAND_MARGIN_Y)
-    gmsh.model.geo.synchronize()
 
     gmsh.model.mesh.field.add("Box", 1)
     gmsh.model.mesh.field.setNumber(1, "VIn", h_band)
@@ -341,9 +381,6 @@ function create_mesh(case_dir::String, y_left::Float64, y_right::Float64)
     return mesh_file
 end
 
-# ============================================================================
-# Plot helpers
-# ============================================================================
 function save_mesh_plot(cell_coords, out_file)
     p = plot(aspect_ratio=:equal, size=(560, 1080), dpi=PNG_DPI,
              xlabel="x (mm)", ylabel="y (mm)", title="Offset double-notch mesh",
@@ -378,78 +415,10 @@ function save_damage_plot(cell_coords, d_vals::Vector{Float64}; title_str, out_f
     closeall()
 end
 
-# ============================================================================
-# Crack-tip / coalescence metrics
-# ============================================================================
-function safe_eval(field, x, y, default)
-    try
-        val = field(Gridap.Geometry.Point(x, y))
-        return isfinite(val) ? val : default
-    catch
-        return default
-    end
-end
-
-function crack_tips_from_field(sh, y_left, y_right)
-    xs_left = collect(range(A_LEFT, W, length=1601))
-    x_left_tip = A_LEFT
-    for x in xs_left
-        dval = 1.0 - safe_eval(sh, x, y_left, 1.0)
-        if dval >= D_CRACK
-            x_left_tip = x
-        end
-    end
-
-    xs_right = collect(range(W - A_RIGHT, 0.0, length=1601))
-    x_right_tip = W - A_RIGHT
-    for x in xs_right
-        dval = 1.0 - safe_eval(sh, x, y_right, 1.0)
-        if dval >= D_CRACK
-            x_right_tip = x
-        end
-    end
-    return x_left_tip, x_right_tip
-end
-
-function aligned_through_damage(sh, y_line::Float64)
-    xs = range(A_LEFT, W - A_RIGHT, length=801)
-    for x in xs
-        dval = 1.0 - safe_eval(sh, x, y_line, 1.0)
-        if dval < D_THROUGH
-            return false
-        end
-    end
-    return true
-end
-
 @inline left_extension(x_left_tip) = max(0.0, x_left_tip - A_LEFT)
 @inline right_extension(x_right_tip) = max(0.0, (W - A_RIGHT) - x_right_tip)
 @inline ligament_gap(x_left_tip, x_right_tip) = max(0.0, x_right_tip - x_left_tip)
 
-# ============================================================================
-# Solvers
-# ============================================================================
-function solve_displacement(uh_prev, sh, FdhPrev, U_u, V_u, dΩ)
-    a(u, v) = ∫((ε_op(v) ⊙ (σfun ∘ (ε_op(u), ε_op(uh_prev), sh)))) * dΩ
-    b(v) = 0.0
-    op = AffineFEOperator(a, b, U_u, V_u)
-    return solve(op)
-end
-
-function solve_phasefield(sh_prev, x0_pf, ψhPlusPrev, V_d, U_d, dΩ)
-    nls = NLSolver(show_trace=false, method=:newton, linesearch=BackTracking(), iterations=10)
-    solver = FESolver(nls)
-    U_loc = TrialFESpace(V_d)
-    res(s, ϕ) = ∫((3/4)*Gc*ls*∇(ϕ)⋅∇(s) + (degDer∘(s))*ψhPlusPrev*ϕ - ((3/8)*Gc/ls)*ϕ) * dΩ
-    op = FEOperator(res, U_loc, V_d)
-    sh_out = FEFunction(U_loc, x0_pf)
-    sh_out, cache = solve!(sh_out, solver, op, nothing)
-    return sh_out, get_free_dof_values(sh_out), cache
-end
-
-# ============================================================================
-# Result type
-# ============================================================================
 Base.@kwdef mutable struct RunResult
     case_label::String = ""
     y_left::Float64 = 0.0
@@ -467,16 +436,13 @@ Base.@kwdef mutable struct RunResult
     runtime_s::Float64 = 0.0
 end
 
-# ============================================================================
-# Main
-# ============================================================================
 function run_all()
     mkpath(OUTPUT_DIR)
     println("=" ^ 78)
     println("Offset double-notch brittle fatigue | notch-offset scan")
     println("=" ^ 78)
-    @printf("  E = %.0f MPa, nu = %.2f, Gc = %.3f N/mm, l0 = %.4f mm\n", E_mat, ν_mat, Gc, l0)
-    @printf("  alphaT = %.6f N/mm^2, R = %.2f\n", αT, R_RATIO)
+    @printf("  E = %.3g GPa, nu = %.2f, Gc = %.6g kN/mm, l0 = %.4f mm\n", E_mat, ν_mat, Gc, l0)
+    @printf("  alphaT = %.6f GPa, R = %.2f\n", αT, R_RATIO)
     @printf("  Umax = %.4f mm\n", U_MAX)
     println("  offset cases = $(map(x -> x[1], OFFSET_CASES))")
     println("  cycles <= $(MAX_CYCLES), substeps/cycle = $(N_STEPS_PER_CYCLE)")
@@ -497,7 +463,7 @@ function run_all()
         reffe_d = ReferenceFE(lagrangian, Float64, order)
         V_u = TestFESpace(model, reffe_u, conformity=:H1,
                           dirichlet_tags=["bottom", "top", "left_anchor"],
-                          dirichlet_masks=[(false, true), (false, true), (true, false)])
+                          dirichlet_masks=[(false, true), (false, true), (true, true)])
         V_d = TestFESpace(model, reffe_d, conformity=:H1)
         U_d = TrialFESpace(V_d)
         cell_coords = get_cell_coordinates(Ω)
@@ -511,53 +477,57 @@ function run_all()
         println("-" ^ 78)
 
         sh = interpolate_everywhere(x -> 1.0, U_d)
-        x0_pf = ones(Float64, num_free_dofs(V_d))
-        ψPlusPrev = CellState(ψ_Crit, dΩ)
-        αPrev = CellState(0.0, dΩ)
-        αbPrev = CellState(0.0, dΩ)
-        αhPlusPrev = project_field(αPrev, model, dΩ, order)
-        αbhPlusPrev = project_field(αbPrev, model, dΩ, order)
+        graph = crack_graph(Ω,V_d)
+        left = notch_node(graph,A_LEFT,y_left)
+        right = notch_node(graph,W-A_RIGHT,y_right)
+        Hplus = CellState(0.0,dΩ)
+        history = fatigue_state(dΩ)
         result = RunResult(case_label=case_label, y_left=y_left, y_right=y_right)
         run_t0 = time()
         next_vtk_idx = 1
-        cycle_u = cycle_displacements(U_MAX)
-        u0_bottom(x) = VectorValue(0.0, 0.0)
-        u0_top(x) = VectorValue(0.0, 0.0)
-        u0_anchor(x) = VectorValue(0.0, 0.0)
-        U_u0 = TrialFESpace(V_u, [u0_bottom, u0_top, u0_anchor])
-        uh_last = FEFunction(U_u0, zeros(Float64, num_free_dofs(U_u0)))
+        levels = cycle_levels(U_MAX,R_RATIO,N_STEPS_PER_CYCLE)
+        fixed(x) = VectorValue(0.0,0.0)
+        function displacement(s,load)
+            top(x) = VectorValue(0.0,load)
+            U_u = TrialFESpace(V_u,[fixed,top,fixed])
+            elastic_fatigue_displacement(s,U_u,V_u,dΩ)
+        end
+        function snapshot(name, u, s)
+            α = project_field(history.accumulated,model,dΩ,0)
+            f = project_field(history.factor,model,dΩ,0)
+            Hfield = project_field(Hplus,model,dΩ,0)
+            writevtk(Ω,joinpath(case_dir,name),
+                     cellfields=["d"=>1.0-s,"u"=>u,"H"=>Hfield,"sigmaeq"=>sigmaeq ∘ symmetric_gradient(u),
+                                 "alpha_bar"=>α,"alpha"=>α,"falpha"=>f],nsubcells=4)
+        end
 
-        gap0 = ligament_gap(A_LEFT, W - A_RIGHT)
+        MAX_CYCLES > 0 || error("MAX_CYCLES must be positive")
+        gap0 = ligament_gap(A_LEFT,W-A_RIGHT)
+        uh_last = displacement(sh,last(levels))
         for cycle in 1:MAX_CYCLES
-            for u_val in cycle_u
-                u_bc_bottom(x) = VectorValue(0.0, 0.0)
-                u_bc_top(x) = VectorValue(0.0, u_val)
-                u_bc_left_anchor(x) = VectorValue(0.0, 0.0)
-                U_u = TrialFESpace(V_u, [u_bc_bottom, u_bc_top, u_bc_left_anchor])
-                FdhPrev = FatigueDegrad ∘ αbhPlusPrev
-                uh = solve_displacement(uh_last, sh, FdhPrev, U_u, V_u, dΩ)
-                uh_last = uh
-                ψhPos_in = ψPos ∘ (ε_op(uh), FdhPrev)
-                update_state!(new_EnergyState, ψPlusPrev, ψhPos_in)
-                ψhPlusPrev = project_field(ψPlusPrev, model, dΩ, order)
-                sh, x0_pf, _ = solve_phasefield(sh, x0_pf, ψhPlusPrev, V_d, U_d, dΩ)
-
-                ψhPosOrg_in = ψPosOrg ∘ (ε_op(uh))
-                αPrev = αNC ∘ (sh, ψhPosOrg_in)
-                αbPrev = FatiguehistoryVariable ∘ (αPrev, αhPlusPrev, αbhPlusPrev)
-                αhPlusPrev = project_field(αPrev, model, dΩ, order)
-                αbhPlusPrev = project_field(αbPrev, model, dΩ, order)
+            observe_elastic!(Hplus,history,sh,uh_last;preload=true)
+            for u_val in levels
+                uh = displacement(sh,u_val)
+                observe_elastic!(Hplus,history,sh,uh)
             end
-
-            x_left_tip, x_right_tip = crack_tips_from_field(sh, y_left, y_right)
-            gap_now = ligament_gap(x_left_tip, x_right_tip)
-            a_left = left_extension(x_left_tip)
-            a_right = right_extension(x_right_tip)
-            dmax_now = 1.0 - minimum(get_free_dof_values(sh))
-            α_qp = evaluate(αbhPlusPrev, cell_pts)
-            alpha_max = maximum([maximum(α_qp[i]) for i in eachindex(α_qp)])
-            f_qp = evaluate(FatigueDegrad ∘ αbhPlusPrev, cell_pts)
-            f_min = minimum([minimum(f_qp[i]) for i in eachindex(f_qp)])
+            commit_cycle!(history,1,αT)
+            factor = project_field(history.factor,model,dΩ,order)
+            driving = project_field(Hplus,model,dΩ,order)
+            sh = solve_at1(sh,driving,factor,V_d,U_d,dΩ)
+            uh_last = displacement(sh,last(levels))
+            damage = 1 .- get_free_dof_values(sh)
+            # Overlapping x projections alone do not establish crack coalescence.
+            left_tip,seen = connected_front(graph,damage,left,D_CRACK)
+            right_tip,_ = connected_front(graph,damage,right,D_CRACK;direction=-1)
+            gap_now = ligament_gap(left_tip[1],right_tip[1])
+            a_left = left_extension(left_tip[1])
+            a_right = right_extension(right_tip[1])
+            dmax_now = maximum(damage)
+            alpha_max = maximum(maximum,evaluate(history.accumulated,history.points))
+            f_min = fatigue_factor(alpha_max,αT)
+            if seen[right] && isnothing(result.cycle_coalescence)
+                result.cycle_coalescence = cycle
+            end
 
             push!(result.cycles, cycle)
             push!(result.time_hist, time() - run_t0)
@@ -574,48 +544,21 @@ function run_all()
             end
 
             bridge_progress = clamp((gap0 - gap_now) / max(gap0, 1e-12), 0.0, 1.0)
-            while uh_last !== nothing &&
-                  next_vtk_idx <= length(VTK_BRIDGE_LEVELS) &&
+            if cycle % 20 == 0
+                snapshot(@sprintf("result_cycle%04d",cycle), uh_last, sh)
+            end
+            while next_vtk_idx <= length(VTK_BRIDGE_LEVELS) &&
                   bridge_progress >= VTK_BRIDGE_LEVELS[next_vtk_idx]
-                ψhPlusPrev = project_field(ψPlusPrev, model, dΩ, order)
-                f_field = FatigueDegrad ∘ αbhPlusPrev
-                out_tag = @sprintf("result_bridge%02d_cycle%04d",
-                                   round(Int, 100 * VTK_BRIDGE_LEVELS[next_vtk_idx]), cycle)
-                writevtk(
-                    Ω,
-                    joinpath(case_dir, out_tag),
-                    cellfields=["d" => (1.0 - sh), "u" => uh_last, "H" => ψhPlusPrev,
-                                "alpha" => αbhPlusPrev, "falpha" => f_field],
-                    nsubcells=4
-                )
+                tag = @sprintf("result_bridge%02d_cycle%04d",
+                               round(Int,100*VTK_BRIDGE_LEVELS[next_vtk_idx]),cycle)
+                snapshot(tag,uh_last,sh)
                 next_vtk_idx += 1
             end
-
-            if isnothing(result.cycle_coalescence) && gap_now <= COALESCE_TOL
-                result.cycle_coalescence = cycle
-                if isapprox(y_left, y_right; atol=1e-8)
-                    println(@sprintf("  aligned coalescence first reached at cycle %d; waiting for full through-damage", cycle))
-                else
-                    println(@sprintf("  coalescence reached at cycle %d", cycle))
-                    break
-                end
-            end
-
-            if isapprox(y_left, y_right; atol=1e-8) &&
-               !isnothing(result.cycle_coalescence) &&
-               aligned_through_damage(sh, y_left)
-                println(@sprintf("  full through-damage reached at cycle %d", cycle))
-                break
-            end
-
-            if cycle >= STAGNATION_WINDOW &&
-               dmax_now >= 0.999 &&
-               f_min <= 1e-6
+            if cycle >= STAGNATION_WINDOW && dmax_now >= 0.999 && f_min <= 1e-6 &&
+               isnothing(result.cycle_stagnation) && isnothing(result.cycle_coalescence)
                 recent_gaps = @view result.gap_hist[end-STAGNATION_WINDOW+1:end]
-                if maximum(recent_gaps) - minimum(recent_gaps) <= STAGNATION_GAP_TOL
+                if maximum(recent_gaps)-minimum(recent_gaps) <= STAGNATION_GAP_TOL
                     result.cycle_stagnation = cycle
-                    println(@sprintf("  crack-growth stagnation detected at cycle %d (gap ≈ %.4f mm)", cycle, gap_now))
-                    break
                 end
             end
         end
@@ -633,16 +576,7 @@ function run_all()
         end
 
         if uh_last !== nothing
-            ψhPlusPrev = project_field(ψPlusPrev, model, dΩ, order)
-            f_field = FatigueDegrad ∘ αbhPlusPrev
-            writevtk(
-                Ω,
-                joinpath(case_dir, "result_final"),
-                cellfields=["d" => (1.0 - sh), "u" => uh_last, "H" => ψhPlusPrev,
-                            "alpha" => αbhPlusPrev, "falpha" => f_field],
-                nsubcells=4
-            )
-
+            snapshot("result_final",uh_last,sh)
             s_qp_final = evaluate(sh, cell_pts)
             d_cell_final = [1.0 - mean(s_qp_final[i]) for i in 1:length(s_qp_final)]
             save_damage_plot(

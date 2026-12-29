@@ -1,37 +1,5 @@
-# ============================================================================
-# 单边缺口拉伸试样（SENT）弹性相场断裂
-#
-# 文献: Miehe, Hofacker, Welschinger, CMAME 199 (2010) 2765–2778
-#       "A phase field model for rate-independent crack propagation:
-#        Robust algorithmic implementation based on operator splits"
-#
-# 对标: Section 5.1 — Single edge notched tension test (Fig. 7 & Fig. 8)
-#
-# 物理模型:
-#   AT2 相场模型
-#   两种张拉能分解：Miehe 谱分解 / Amor 体积-偏量分解
-#   两种残余刚度：η = 0 / 1e-6
-#   历史变量场方法（驱动力 H = max(H_old, ψ⁺)）
-#   交错算法（先位移后相场）
-#
-# 几何与材料 (Section 5.1):
-#   正方形板 1×1 mm²，水平预裂纹从左边界中点延伸至中心
-#   λ = 121,150 MPa, G = 80,770 MPa (对应 E≈210,950 MPa, ν≈0.3)
-#   Gc = 2.7×10⁻³ kN/mm = 2.7 N/mm
-#   l₀ = 0.015 mm (l₁ in paper)
-#
-# 边界条件 (Fig. 6a):
-#   底边: ux=0, uy=0 (完全固定)
-#   顶边: ux=0, uy=u (位移控制，仅竖向)
-#
-# 加载方案:
-#   前 500 步: Δu = 1e-5 mm
-#   此后: Δu = 1e-6 mm（捕捉断裂过程）
-#
-# 预期结果 (Fig. 7a):
-#   峰值载荷 F_peak ≈ 0.60 kN 附近，位移 u ≈ 5.4e-3 mm
-#   断裂位移 u ≈ 6.0e-3 mm
-# ============================================================================
+# SENT tension, Zhang et al. (2026), Table 4. Geometry after Miehe, Hofacker
+# and Welschinger (2010), §5.1. Lengths in mm, stress in MPa and Gc in N/mm.
 
 using Gmsh: gmsh
 using Gridap
@@ -59,101 +27,49 @@ default(
     tick_direction=:in,
 )
 
-# ============================================================================
-# 几何参数
-# ============================================================================
-const W = 1.0        # 试样宽度 (mm)
-const H = 1.0        # 试样高度 (mm)
-const a0 = 0.5       # 预裂纹长度：从左边界到中心 (mm)
-const y_notch = 0.5  # 预裂纹高度位置 (mm)
-const CH_PRECRACK_FACTOR = 0.5   # 裂纹总宽度取 h_fine，因此半宽为 0.5*h_fine
+# Geometry in mm. The notch width is set by the local mesh spacing.
+const W = 1.0
+const H = 1.0
+const a0 = 0.5
+const y_notch = 0.5
+const CH_PRECRACK_FACTOR = 0.5
 
-# ============================================================================
-# 材料参数 (Miehe 2010 Section 5.1)
-# 原文给 Lamé 常数: λ=121.15 kN/mm², μ=80.77 kN/mm²
-# 换算: E = μ(3λ+2μ)/(λ+μ) ≈ 210,950 MPa, ν = λ/[2(λ+μ)] ≈ 0.3
-# ============================================================================
-const λ_mat = 121_150.0   # MPa = 121.15 kN/mm²
-const G_mat =  80_770.0   # MPa = 80.77 kN/mm²
-const E_mat = G_mat * (3λ_mat + 2G_mat) / (λ_mat + G_mat)
-const ν_mat = λ_mat / (2 * (λ_mat + G_mat))
+# Isotropic plane-strain elasticity in MPa.
+const E_mat = 210_000.0
+const ν_mat = 0.3
+const G_mat = E_mat / (2*(1+ν_mat))
+const λ_mat = E_mat*ν_mat / ((1+ν_mat)*(1-2ν_mat))
 
-# ============================================================================
-# 相场参数
-# ============================================================================
-const Gc   = 2.7          # 临界能量释放率 (N/mm)
-const l0   = 0.015        # 长度尺度参数 (mm)，按原文恢复
+# AT2 fracture toughness (N/mm) and length scale (mm).
+const Gc   = 2.7
+const l0   = 0.015
 
-# ============================================================================
-# 网格参数
-# ============================================================================
-const h_fine   = 0.005    # 裂纹路径细网格 (mm)
-const h_coarse = 0.05     # 远场粗网格 (mm)
-const REFINE_XMIN_SENT = 0.45   # SENT 固定矩形细化区左边界
-const REFINE_XMAX_SENT = 1.00   # SENT 固定矩形细化区右边界
-const REFINE_YMIN_SENT = 0.35   # SENT 固定矩形细化区下边界（右侧全高覆盖，减小网格偏置）
-const REFINE_YMAX_SENT = 0.65   # SENT 固定矩形细化区上边界
+const h_fine   = 0.005
+const h_coarse = 0.05
+const REFINE_XMIN_SENT = 0.45
+const REFINE_XMAX_SENT = 1.00
+const REFINE_YMIN_SENT = 0.35
+const REFINE_YMAX_SENT = 0.65
 
-# ============================================================================
-# 加载参数
-# ============================================================================
-const N_STEPS_COARSE = 500       # 粗步阶段步数（总步数约1000）
-const Δu_coarse      = 8.0e-6    # 粗加载步长
-const Δu_fine        = 8.0e-6    # 细加载步长
-const u_end          = 8.0e-3    # 最大位移（当前设置下总步数约1000）
-const F_STOP_TOL     = 1.0e-3    # 反力停止阈值 [N]，视为“已降到0”
+const N_STEPS_COARSE = 500
+const Δu_coarse      = 8.0e-6
+const Δu_fine        = 8.0e-6
+const u_end          = 8.0e-3
+const F_STOP_TOL     = 1.0e-3
 
-# ============================================================================
-# 输出控制
-# ============================================================================
 const OUTPUT_DIR    = "results_ElasticFracture_SENT_Tension"
 const SAVE_VTK      = true
 const ENABLE_PNG    = true
 const PNG_DPI       = 150
 const PNG_NX        = 520
 const PNG_NY        = 520
-const VTK_ONSET_LEVEL = 0.999   # 第一张：d 刚达到 1
-const VTK_FORCE_DROP_LEVELS = (0.75, 0.50, 0.25)  # 之后按反力相对起裂时刻继续下降来保存
+const VTK_ONSET_LEVEL = 0.999
+const VTK_FORCE_DROP_LEVELS = (0.75, 0.50, 0.25)
 const CASES_TO_RUN = [
-    (tag="spectral_eta0",    split=:spectral, eta_k=0.0,  label="Miehe split, η=0"),
-    (tag="spectral_eta1em6", split=:spectral, eta_k=1e-6, label="Miehe split, η=1e-6"),
-    (tag="amor_eta0",        split=:amor,     eta_k=0.0,  label="Amor split, η=0"),
-    (tag="amor_eta1em6",     split=:amor,     eta_k=1e-6, label="Amor split, η=1e-6"),
+    (tag="amor_eta1em10", split=:amor, eta_k=1e-10, label="Amor, η=1e-10"),
+    (tag="spectral_eta1em10", split=:spectral, eta_k=1e-10, label="Spectral, η=1e-10"),
 ]
 
-# ============================================================================
-# Miehe 2010 谱分解（原文风格）
-# ψ⁺ = λ/2·<tr(ε)>₊² + G·Σ_a<ε_a>₊²
-# 对于当前平面应变实现，取面内两个主应变与 ε₃=0
-# ============================================================================
-@inline function miehe_psi_plus(ε_2d::SymTensorValue{2,Float64,3})
-    ε11 = ε_2d[1,1]
-    ε22 = ε_2d[2,2]
-    ε12 = ε_2d[1,2]
-    avg = 0.5 * (ε11 + ε22)
-    dif = 0.5 * (ε11 - ε22)
-    rad = sqrt(dif^2 + ε12^2)
-    ε1  = avg + rad
-    ε2  = avg - rad
-    ε3  = 0.0
-    trp = max(ε1 + ε2 + ε3, 0.0)
-    return 0.5 * λ_mat * trp^2 +
-           G_mat * (max(ε1, 0.0)^2 + max(ε2, 0.0)^2 + max(ε3, 0.0)^2)
-end
-
-@inline function amor_psi_plus(ε_2d::SymTensorValue{2,Float64,3})
-    trε = tr(ε_2d)
-    ε_dev = ε_2d - 0.5 * trε * one(ε_2d)
-    κ_pos = max(trε, 0.0)
-    return 0.5 * λ_mat * κ_pos^2 + G_mat * inner(ε_dev, ε_dev)
-end
-
-# 降解函数 g(d) = (1-d)² + η_k
-@inline g_deg(d::Float64, eta_k::Float64) = (1.0 - clamp(d, 0.0, 1.0))^2 + eta_k
-
-# ============================================================================
-# 弹性刚度张量 (平面应变，各向同性)
-# ============================================================================
 function elastic_stiffness()
     C1111 = λ_mat + 2G_mat
     C1122 = λ_mat
@@ -165,32 +81,116 @@ function elastic_stiffness()
     )
 end
 const C_elastic = elastic_stiffness()
-const ε_op = symmetric_gradient
 
-# ============================================================================
-# 更新历史变量函数（供 update_state! 使用）
-# H_{n+1} = max(H_n, ψ⁺_current)
-# ============================================================================
-# 历史变量更新
-# Gridap update_state! 要求返回 (need_to_update::Bool, new_state...)
-function update_H(state, psi_plus)
-    new_H = max(state, psi_plus)
-    return new_H > state, new_H
+# Plane strain constrains total ε33, not the plastic or elastic parts.
+@inline function amor_energy(e, λ, G, e33=0.0)
+    t = e[1,1] + e[2,2] + e33
+    m = t / 3
+    dev2 = (e[1,1]-m)^2 + (e[2,2]-m)^2 + (e33-m)^2 + 2 * e[1,2]^2
+    return (λ + 2G/3) * max(t, 0.0)^2 / 2 + G * dev2
 end
 
-# ============================================================================
-# 网格生成（原始裂纹槽几何 + 固定矩形细化区 + 三角形网格）
-# ============================================================================
+# Table A.2 uses effective stress. The hydrostatic part cancels in Eq. (21).
+@inline function effective_mises(e, G, e33=0.0)
+    x, y = e[1,1], e[2,2]
+    return G * sqrt(2 * ((x-y)^2 + (y-e33)^2 + (e33-x)^2 + 6*e[1,2]^2))
+end
+
+function elastic_fields(d, u, history, G)
+    q(e) = effective_mises(e, G)
+    return ["d"=>d, "u"=>u, "uh"=>u, "H"=>history, "sigmaeq"=>q ∘ symmetric_gradient(u)]
+end
+
+# For prescribed displacements proportional to one scalar load and no
+# tractions, u / load is a valid virtual displacement of unit amplitude.
+function conjugate_force(uh, stress, load, dΩ)
+    load > 0 || throw(ArgumentError("Expected a positive displacement"))
+    force = sum(∫(stress ⊙ symmetric_gradient(uh)) * dΩ) / load
+    isfinite(force) || error("Non-finite reaction")
+    return force
+end
+
+function monotone_loads(limit, increment; coarse_steps=0, coarse_increment=increment)
+    limit > 0 && increment > 0 && coarse_increment > 0 && coarse_steps >= 0 ||
+        throw(ArgumentError("Invalid displacement schedule"))
+    n = min(coarse_steps, ceil(Int,limit / coarse_increment))
+    loads = [min(i * coarse_increment,limit) for i in 1:n]
+    start = isempty(loads) ? 0.0 : last(loads)
+    extra = max(0, ceil(Int,(limit-start)/increment))
+    append!(loads, (min(start + i*increment,limit) for i in 1:extra))
+    if length(loads) > 1 && abs(loads[end-1]-limit) <= 8eps(float(limit))
+        pop!(loads)
+    end
+    loads[end] = limit
+    return loads
+end
+
+@inline function elastic_drive(e, λ, G, split)
+    split == :amor && return amor_energy(e, λ, G)
+    split == :spectral || error("Unknown energy split: $split")
+    mean = (e[1,1] + e[2,2]) / 2
+    radius = hypot((e[1,1] - e[2,2]) / 2, e[1,2])
+    return λ/2 * max(2mean, 0.0)^2 +
+           G * (max(mean + radius, 0.0)^2 + max(mean - radius, 0.0)^2)
+end
+
+function elastic_increment(dh, history, U_u, V_u, U_d, V_d, Ω, dΩ, points, C,
+                           load, λ, G, gc, ell, eta, split; stopped=()->false)
+    degradation(z) = (1 - z)^2 + eta
+    function equilibrium(d)
+        g = degradation ∘ d
+        a(u,v) = ∫(g * ((C ⊙ symmetric_gradient(u)) ⊙ symmetric_gradient(v))) * dΩ
+        b(v) = ∫(VectorValue(0.0,0.0) ⋅ v) * dΩ
+        solve(AffineFEOperator(a,b,U_u,V_u))
+    end
+    # P1 triangles have constant strain. Hold the committed history fixed
+    # during the staggered solve, then update it at equilibrium.
+    trial_history = similar(history)
+    function driving!(u)
+        strains = evaluate(symmetric_gradient(u),points)
+        for i in eachindex(history)
+            trial_history[i] = max(history[i],elastic_drive(strains[i][1],λ,G,split))
+        end
+        CellField(trial_history,Ω)
+    end
+    lower = get_free_dof_values(dh)
+    previous_u = nothing
+    for iteration in 1:2500
+        stopped() && return nothing
+        uh = equilibrium(dh)
+        H = driving!(uh)
+        a(d,q) = ∫((gc/ell + 2H)*d*q + gc*ell*(∇(d) ⋅ ∇(q))) * dΩ
+        b(q) = ∫(2H*q) * dΩ
+        candidate = solve(AffineFEOperator(a,b,U_d,V_d))
+        values = get_free_dof_values(candidate)
+        all(isfinite,values) || error("Non-finite phase field at displacement $load")
+        values .= clamp.(values,lower,1.0)
+        u = get_free_dof_values(uh)
+        du = isnothing(previous_u) ? Inf : norm(u-previous_u)/max(norm(u),eps())
+        dd = norm(values-get_free_dof_values(dh))/max(norm(values),eps())
+        dh = FEFunction(U_d,values)
+        if max(du,dd) < 1e-3
+            uh = equilibrium(dh)
+            H = driving!(uh)
+            stress = (degradation ∘ dh) * (C ⊙ symmetric_gradient(uh))
+            reaction = conjugate_force(uh,stress,load,dΩ)
+            copyto!(history,trial_history)
+            return uh,dh,H,reaction
+        end
+        previous_u = u
+    end
+    error("Staggered solve did not converge at displacement $load mm")
+end
+
 function create_mesh()
     mkpath(OUTPUT_DIR)
-    println("\n生成 SENT 网格（预裂纹 a₀ = $(a0) mm，三角形局部加密）...")
+    println("\nGenerating the SENT mesh (a₀ = $(a0) mm)...")
 
     gmsh.initialize()
     gmsh.option.setNumber("General.Terminal", 0)
     gmsh.model.add("SENT_tension")
 
     CH = CH_PRECRACK_FACTOR * h_fine
-    # ── 原始裂纹槽几何 ──
     gmsh.model.geo.addPoint(0.0,         0.0,           0.0, h_coarse, 1)
     gmsh.model.geo.addPoint(W,           0.0,           0.0, h_coarse, 2)
     gmsh.model.geo.addPoint(W,           y_notch,       0.0, h_coarse, 10)
@@ -221,7 +221,6 @@ function create_mesh()
     gmsh.model.addPhysicalGroup(1, [1],  1);  gmsh.model.setPhysicalName(1, 1, "bottom")
     gmsh.model.addPhysicalGroup(1, [3],  2);  gmsh.model.setPhysicalName(1, 2, "top")
 
-    # ── 固定矩形细化区，不随 l0 改变 ──
     gmsh.model.mesh.field.add("Box", 1)
     gmsh.model.mesh.field.setNumber(1, "VIn",  h_fine)
     gmsh.model.mesh.field.setNumber(1, "VOut", h_coarse)
@@ -242,18 +241,15 @@ function create_mesh()
     n_nodes = length(gmsh.model.mesh.getNodes()[1])
     n_quads = length(gmsh.model.mesh.getElementsByType(3)[1])
     n_trias = length(gmsh.model.mesh.getElementsByType(2)[1])
-    println("  网格节点数:   $(n_nodes)")
-    println("  三角形单元数: $(n_trias)")
-    println("  四边形单元数: $(n_quads)")
-    println("  固定细化框: x ∈ [$(REFINE_XMIN_SENT), $(REFINE_XMAX_SENT)], y ∈ [$(REFINE_YMIN_SENT), $(REFINE_YMAX_SENT)]")
+    println("  Mesh nodes:   $(n_nodes)")
+    println("  Triangles: $(n_trias)")
+    println("  Quadrilaterals: $(n_quads)")
+    println("  Refined region: x ∈ [$(REFINE_XMIN_SENT), $(REFINE_XMAX_SENT)], y ∈ [$(REFINE_YMIN_SENT), $(REFINE_YMAX_SENT)]")
 
     gmsh.finalize()
     return mesh_file
 end
 
-# ============================================================================
-# 绘制网格
-# ============================================================================
 function plot_mesh(mesh_file::String)
     gmsh.initialize()
     gmsh.option.setNumber("General.Terminal", 0)
@@ -297,12 +293,9 @@ function plot_mesh(mesh_file::String)
 
     savefig(p, joinpath(OUTPUT_DIR, "mesh_SENT.png"))
     gmsh.finalize()
-    println("  ✓ 网格图: mesh_SENT.png")
+    println("  Mesh plot: mesh_SENT.png")
 end
 
-# ============================================================================
-# 标量场云图（PNG，直接按单元坐标填色，和VTU单元场保持一致）
-# ============================================================================
 function save_damage_plot(cell_coords, d_vals::Vector{Float64};
                           title_str::String, out_file::String,
                           dpi::Int=PNG_DPI, cmap=:jet, vmin=0.0, vmax=1.0)
@@ -325,32 +318,10 @@ end
 case_curve_csv(tag::String) = joinpath(OUTPUT_DIR, "F_u_curve_$(tag).csv")
 case_curve_png(tag::String) = joinpath(OUTPUT_DIR, "F_u_curve_SENT_$(tag).png")
 case_damage_png(tag::String) = joinpath(OUTPUT_DIR, "d_final_SENT_$(tag).png")
-case_marker(tag::String) = joinpath(OUTPUT_DIR, ".done_$(tag)")
-case_final_vtu(tag::String) = joinpath(OUTPUT_DIR, "result_final_$(tag).vtu")
-
-function legacy_case_done(tag::String)
-    tag == "spectral_eta0" || return false
-    return isfile(joinpath(OUTPUT_DIR, "F_u_curve.csv")) &&
-           isfile(joinpath(OUTPUT_DIR, "result_final.vtu"))
-end
-
-function case_done(tag::String)
-    return (isfile(case_curve_csv(tag)) && isfile(case_final_vtu(tag))) ||
-           isfile(case_marker(tag)) || legacy_case_done(tag)
-end
-
-function touch_case_marker(tag::String)
-    open(case_marker(tag), "w") do io
-        println(io, "completed")
-    end
-end
-
 function load_curve_csv(tag::String)
     csv_file = case_curve_csv(tag)
     if isfile(csv_file)
         data = readdlm(csv_file, ',', skipstart=1)
-    elseif tag == "spectral_eta0" && isfile(joinpath(OUTPUT_DIR, "F_u_curve.csv"))
-        data = readdlm(joinpath(OUTPUT_DIR, "F_u_curve.csv"), ',', skipstart=1)
     else
         return nothing
     end
@@ -366,78 +337,32 @@ end
 
 function save_combined_fu_plot()
     styles = Dict(
-        "spectral_eta0"    => (label="Miehe split, η=0",    color=:royalblue,   linestyle=:solid),
-        "spectral_eta1em6" => (label="Miehe split, η=1e-6", color=:deepskyblue3, linestyle=:dash),
-        "amor_eta0"        => (label="Amor split, η=0",     color=:firebrick2,  linestyle=:solid),
-        "amor_eta1em6"     => (label="Amor split, η=1e-6",  color=:darkorange2, linestyle=:dash),
+        :spectral => (color=:royalblue, linestyle=:dash),
+        :amor => (color=:firebrick2, linestyle=:solid),
     )
-    p = plot(xlabel="位移 u (×10⁻³ mm)", ylabel="反力 F (kN)",
-             title="SENT 拉伸 F-u 曲线对比",
+    p = plot(xlabel="Displacement u (×10⁻³ mm)", ylabel="Reaction F (kN)",
+             title="SENT tensile response",
              size=(860, 520), dpi=150, grid=true, legend=:topright)
     n_loaded = 0
     for case in CASES_TO_RUN
         curve = load_curve_csv(case.tag)
         curve === nothing && continue
-        sty = styles[case.tag]
+        sty = styles[case.split]
         plot!(p, curve.u_mm .* 1e3, curve.F_kN;
-              label=sty.label, color=sty.color, linestyle=sty.linestyle, linewidth=2.2)
+              label=case.label, color=sty.color, linestyle=sty.linestyle, linewidth=2.2)
         n_loaded += 1
     end
     if n_loaded > 0
         savefig(p, joinpath(OUTPUT_DIR, "F_u_curve_SENT_compare.png"))
-        println("✓ 多工况 F-u 合图: F_u_curve_SENT_compare.png")
+        println("Combined force–displacement plot: F_u_curve_SENT_compare.png")
     end
 end
 
-# ============================================================================
-# 求解位移场子问题（线性弹性，降解刚度）
-# 弱形式: ∫ g(d)·C:ε(u):ε(v) dΩ = ∫ t·v dΓ  （无体力，无面力）
-# ============================================================================
-function solve_displacement(sh, U_u, V_u, dΩ, eta_k)
-    g_eta = (d -> g_deg(d, eta_k)) ∘ sh
-    a_u(u, v) = ∫( g_eta ⊙ (C_elastic ⊙ ε_op(u) ⊙ ε_op(v)) )dΩ
-    l_u(v)    = 0.0   # 无外部面力（位移通过 Dirichlet BC 施加）
-
-    # 构建线性算子
-    op = AffineFEOperator(a_u, l_u, U_u, V_u)
-    uh = solve(op)
-    return uh
-end
-
-# ============================================================================
-# 求解相场子问题（AT2 线性问题）
-# 弱形式: ∫[(Gc/l₀ + 2H)·d·q + Gc·l₀·∇d·∇q] dΩ = ∫[2H·q] dΩ
-# ============================================================================
-function solve_phasefield(H_field, U_d, V_d, dΩ)
-    coeff_diag(x)  = Gc / l0 + 2.0 * H_field(x)
-    coeff_rhs(x)   = 2.0 * H_field(x)
-
-    a_d(d, q) = ∫( coeff_diag ⊙ d ⊙ q + Gc * l0 * (∇(d) ⋅ ∇(q)) )dΩ
-    l_d(q)    = ∫( coeff_rhs ⊙ q )dΩ
-
-    op = AffineFEOperator(a_d, l_d, U_d, V_d)
-    dh = solve(op)
-    return dh
-end
-
-# ============================================================================
-# 反力计算（顶边积分）
-# F_y = ∫_top σ_yy dΓ = ∫_top g(d)·[λ·tr(ε) + 2G·ε_yy] dΓ
-# 实际实现：在顶部节点处取残差（reaction force）
-# 简化为：从平衡方程对顶边节点的反力求和
-# 这里使用体积积分方法：F = ∫_Ω σ:ε(v_test) dΩ
-# ============================================================================
-
-function run_case(model, Ω, dΩ, cell_coords, V_u, V_d, U_d, V_dg, Γ_top, dΓ_top, n_top, e_y, case)
-    if case_done(case.tag)
-        println("\n>>> 检测到 $(case.tag) 已完成，跳过求解")
-        return
-    end
-
+function run_case(model, Ω, dΩ, cell_coords, V_u, V_d, U_d, case)
     n_cells = num_cells(Ω)
     dh     = interpolate_everywhere(x -> 0.0, U_d)
     H_vals = zeros(n_cells)
-    H_fe   = FEFunction(V_dg, H_vals)
+    H_fe = CellField(H_vals, Ω)
 
     quad_cache = CellQuadrature(Ω, 2)
     cell_pts   = get_cell_points(quad_cache)
@@ -447,94 +372,24 @@ function run_case(model, Ω, dΩ, cell_coords, V_u, V_d, U_d, V_dg, Γ_top, dΓ_
     F_kN_history = Float64[]
     time_history = Float64[]
 
-    step = 0
-    u_current = 0.0
     crack_started = false
     F_onset = 0.0
     next_vtk_level = 1
     uh = nothing
     run_t0 = time()
-    psi_driver = case.split == :spectral ? miehe_psi_plus : amor_psi_plus
 
     println("\n" * "-"^70)
-    println("运行工况: $(case.label)")
+    println("Case: $(case.label)")
     println("-"^70)
 
-    while u_current < u_end
-        step += 1
-        Δu = step <= N_STEPS_COARSE ? Δu_coarse : Δu_fine
-        u_current = min(u_current + Δu, u_end)
-
+    loads = monotone_loads(u_end, Δu_fine; coarse_steps=N_STEPS_COARSE, coarse_increment=Δu_coarse)
+    for (step,u_current) in enumerate(loads)
         u_bc_bottom(x) = VectorValue(0.0, 0.0)
         u_bc_top(x)    = VectorValue(0.0, u_current)
         U_u = TrialFESpace(V_u, [u_bc_bottom, u_bc_top])
 
-        min_stagger = 2
-        max_stagger = 20
-        stagger_tol = 1e-4
-        d_old = dh
-        uh = nothing
-        H_prev_vals = copy(H_vals)
-        H_step_vals = copy(H_vals)
-        H_step_fe = H_fe
-        u_err = Inf
-        d_err = Inf
-        u_prev_vals = nothing
-
-        for stagger_iter in 1:max_stagger
-            g_d = (d -> g_deg(d, case.eta_k)) ∘ dh
-            a_u(u, v) = ∫( g_d * (C_elastic ⊙ ε_op(u) ⊙ ε_op(v)) )dΩ
-            l_u(v)    = ∫( VectorValue(0.0,0.0) ⋅ v )dΩ
-            op_u = AffineFEOperator(a_u, l_u, U_u, V_u)
-            uh   = solve(op_u)
-
-            u_curr_vals = copy(get_free_dof_values(uh))
-            if stagger_iter > 1
-                u_err = norm(u_curr_vals .- u_prev_vals) / (norm(u_curr_vals) + 1e-15)
-            end
-            u_prev_vals = u_curr_vals
-
-            εh     = ε_op(uh)
-            ε_qp   = evaluate(εh, cell_pts)
-            psi_qp = zeros(n_cells)
-            for ic in 1:n_cells
-                psi_max = 0.0
-                for iq in eachindex(ε_qp[ic])
-                    psi_max = max(psi_max, psi_driver(ε_qp[ic][iq]))
-                end
-                psi_qp[ic] = psi_max
-            end
-            H_step_vals .= max.(H_prev_vals, psi_qp)
-            H_step_fe = FEFunction(V_dg, H_step_vals)
-
-            a_d(d, q) = ∫( (Gc/l0 + 2.0*H_step_fe) * d * q
-                         + Gc * l0 * (∇(d) ⋅ ∇(q)) )dΩ
-            l_d(q)    = ∫( (2.0*H_step_fe) * q )dΩ
-            op_d = AffineFEOperator(a_d, l_d, U_d, V_d)
-            dh_new = solve(op_d)
-
-            d_vals_new  = get_free_dof_values(dh_new)
-            d_vals_prev = get_free_dof_values(d_old)
-            d_vals_new  .= max.(d_vals_new, d_vals_prev)
-            d_vals_new  .= clamp.(d_vals_new, 0.0, 1.0)
-            dh_new = FEFunction(U_d, d_vals_new)
-
-            Δd_norm = norm(get_free_dof_values(dh_new) .- get_free_dof_values(dh))
-            d_norm  = norm(get_free_dof_values(dh_new)) + 1e-15
-            d_err   = Δd_norm / d_norm
-            dh = dh_new
-
-            if stagger_iter >= min_stagger && max(u_err, d_err) < stagger_tol
-                break
-            end
-        end
-
-        H_vals .= H_step_vals
-        H_fe = H_step_fe
-
-        σ_deg = ((d -> g_deg(d, case.eta_k)) ∘ dh) * (C_elastic ⊙ ε_op(uh))
-        traction_top = σ_deg ⋅ n_top
-        F_y = sum(∫( traction_top ⋅ e_y )dΓ_top)
+        uh, dh, H_fe, F_y = elastic_increment(dh, H_vals, U_u, V_u, U_d, V_d, Ω, dΩ, cell_pts,
+            C_elastic, u_current, λ_mat, G_mat, Gc, l0, case.eta_k, case.split)
         F_kN = F_y * 1e-3
         d_max = maximum(get_free_dof_values(dh))
 
@@ -544,14 +399,14 @@ function run_case(model, Ω, dΩ, cell_coords, V_u, V_d, U_d, V_dg, Γ_top, dΓ_
         push!(time_history, time() - run_t0)
 
         if step % 50 == 0 || d_max > 0.3 || step <= 5
-            @printf "  [%s] 步 %4d | u = %.2e mm | F = %.4f kN | d_max = %.4f\n" case.tag step u_current F_kN d_max
+            @printf "  [%s] Step %4d | u = %.2e mm | F = %.4f kN | d_max = %.4f\n" case.tag step u_current F_kN d_max
         end
 
         if SAVE_VTK && !crack_started && d_max >= VTK_ONSET_LEVEL
             crack_started = true
             F_onset = max(F_y, F_STOP_TOL)
             fname = joinpath(OUTPUT_DIR, @sprintf("result_onset_%s_step%04d", case.tag, step))
-            writevtk(Ω, fname, cellfields=["d"=>dh, "uh"=>uh, "H"=>H_fe], nsubcells=4)
+            writevtk(Ω, fname, cellfields=elastic_fields(dh, uh, H_fe, G_mat), nsubcells=4)
         end
 
         while SAVE_VTK && crack_started && next_vtk_level <= length(VTK_FORCE_DROP_LEVELS) &&
@@ -559,19 +414,19 @@ function run_case(model, Ω, dΩ, cell_coords, V_u, V_d, U_d, V_dg, Γ_top, dΓ_
             target_ratio = VTK_FORCE_DROP_LEVELS[next_vtk_level]
             fname = joinpath(OUTPUT_DIR,
                              @sprintf("result_drop%02d_%s_step%04d", round(Int, 100 * target_ratio), case.tag, step))
-            writevtk(Ω, fname, cellfields=["d"=>dh, "uh"=>uh, "H"=>H_fe], nsubcells=4)
+            writevtk(Ω, fname, cellfields=elastic_fields(dh, uh, H_fe, G_mat), nsubcells=4)
             next_vtk_level += 1
         end
 
         if step > 1 && F_y <= F_STOP_TOL
-            println(">>> $(case.tag) 反力已降到 0 附近，结束")
+            println("$(case.tag) Reaction reached the stopping tolerance.")
             break
         end
     end
 
     if SAVE_VTK
         writevtk(Ω, joinpath(OUTPUT_DIR, "result_final_$(case.tag)"),
-                 cellfields=["d"=>dh, "uh"=>uh, "H"=>H_fe], nsubcells=4)
+                 cellfields=elastic_fields(dh, uh, H_fe, G_mat), nsubcells=4)
     end
 
     step_history = collect(1:length(u_history))
@@ -582,8 +437,8 @@ function run_case(model, Ω, dΩ, cell_coords, V_u, V_d, U_d, V_dg, Γ_top, dΓ_
     end
 
     p_fu = plot(u_history .* 1e3, F_kN_history;
-                xlabel="位移 u (×10⁻³ mm)", ylabel="反力 F (kN)",
-                title="SENT F-u 曲线 | $(case.label)",
+                xlabel="Displacement u (×10⁻³ mm)", ylabel="Reaction F (kN)",
+                title="SENT force–displacement | $(case.label)",
                 linewidth=2.2, color=:royalblue, legend=false,
                 size=(800, 500), dpi=150, grid=true)
     savefig(p_fu, case_curve_png(case.tag))
@@ -595,30 +450,19 @@ function run_case(model, Ω, dΩ, cell_coords, V_u, V_d, U_d, V_dg, Γ_top, dΓ_
         out_file  = case_damage_png(case.tag),
         vmin=0.0, vmax=1.0)
 
-    touch_case_marker(case.tag)
 end
 
-# ============================================================================
-# 主求解循环
-# ============================================================================
 function run_simulation()
     mkpath(OUTPUT_DIR)
     println("="^70)
-    println(" SENT 弹性相场断裂对比  |  Miehe / Amor × η")
+    println(" SENT elastic fracture  |  Miehe / Amor")
     println("="^70)
     @printf "  λ = %.0f MPa,  G = %.0f MPa\n" λ_mat G_mat
     @printf "  E ≈ %.0f MPa,  ν ≈ %.4f\n" E_mat ν_mat
     @printf "  Gc = %.4f N/mm,  l₀ = %.4f mm\n" Gc l0
     @printf "  h_fine = %.4f mm = l₀/%.1f\n" h_fine (l0/h_fine)
-    println("  工况数 = $(length(CASES_TO_RUN))（共享同一网格）")
+    println("  Cases on the same mesh = $(length(CASES_TO_RUN))")
     println("="^70)
-
-    pending_cases = [case for case in CASES_TO_RUN if !case_done(case.tag)]
-    if isempty(pending_cases) && isfile(joinpath(OUTPUT_DIR, "mesh_SENT.msh"))
-        println(">>> 检测到四个工况都已完成，直接整理对比曲线")
-        save_combined_fu_plot()
-        return
-    end
 
     mesh_file = create_mesh()
     model = GmshDiscreteModel(mesh_file)
@@ -629,37 +473,28 @@ function run_simulation()
     Ω  = Triangulation(model)
     dΩ = Measure(Ω, 2)
     cell_coords = get_cell_coordinates(Ω)
-    println("\n网格单元数: $(num_cells(Ω))")
+    println("\nElements: $(num_cells(Ω))")
 
     order = 1
     reffe_u  = ReferenceFE(lagrangian, VectorValue{2,Float64}, order)
     reffe_d  = ReferenceFE(lagrangian, Float64, order)
-    reffe_dg = ReferenceFE(lagrangian, Float64, 0)
 
+    # Both grips restrain horizontal motion. Only the top moves vertically.
     V_u = TestFESpace(model, reffe_u, conformity=:H1,
                       dirichlet_tags=["bottom", "top"],
                       dirichlet_masks=[(true,true), (true,true)])
     V_d = TestFESpace(model, reffe_d, conformity=:H1)
     U_d = TrialFESpace(V_d)
-    V_dg = FESpace(model, reffe_dg, conformity=:L2)
-
-    Γ_top  = BoundaryTriangulation(model; tags=["top"])
-    dΓ_top = Measure(Γ_top, 2)
-    n_top  = get_normal_vector(Γ_top)
-    e_y    = VectorValue(0.0, 1.0)
 
     for case in CASES_TO_RUN
-        run_case(model, Ω, dΩ, cell_coords, V_u, V_d, U_d, V_dg, Γ_top, dΓ_top, n_top, e_y, case)
+        run_case(model, Ω, dΩ, cell_coords, V_u, V_d, U_d, case)
     end
 
     save_combined_fu_plot()
 
     println("\n" * "="^70)
-    println(" 多工况模拟完成！输出目录: $(OUTPUT_DIR)/")
+    println(" All cases completed. Output directory: $(OUTPUT_DIR)/")
     println("="^70)
 end
 
-# ============================================================================
-# 运行
-# ============================================================================
 run_simulation()

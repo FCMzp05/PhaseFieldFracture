@@ -140,7 +140,10 @@ def read_mesh_cached(mesh_path: Path) -> meshio.Mesh:
     cached_mesh = _cache_lookup(_MESH_CACHE, cache_key)
     if cached_mesh is not None:
         return cached_mesh
-    mesh = meshio.read(mesh_path)
+    try:
+        mesh = meshio.read(mesh_path)
+    except SystemExit as exc:
+        raise ValueError(f"Cannot read {mesh_path.name}") from exc
     return _cache_store(_MESH_CACHE, cache_key, mesh)
 
 
@@ -164,24 +167,17 @@ def _merged_points_and_cells(
     cells: np.ndarray,
     tol: float = 1.0e-10,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    quantized = np.round(coords / tol).astype(np.int64)
-    representative_by_key: dict[tuple[int, int], int] = {}
-    remap = np.empty(len(coords), dtype=int)
-    for index, key in enumerate(quantized):
-        tuple_key = (int(key[0]), int(key[1]))
-        representative = representative_by_key.setdefault(tuple_key, index)
-        remap[index] = representative
-
-    unique_ids, inverse = np.unique(remap, return_inverse=True)
-    merged_coords = coords[unique_ids]
+    quantized = np.rint(coords[:, :2] / tol).astype(np.int64)
+    keys = np.ascontiguousarray(quantized).view("V16").ravel()
+    _, first, groups = np.unique(keys, return_index=True, return_inverse=True)
+    order = np.argsort(first)
+    rank = np.empty_like(order)
+    rank[order] = np.arange(len(order))
+    inverse = rank[groups.ravel()]
+    merged_coords = coords[first[order]]
     merged_cells = inverse[cells]
-    if merged_cells.size:
-        merged_cells = np.asarray(
-            [tri for tri in merged_cells if len({int(tri[0]), int(tri[1]), int(tri[2])}) == 3],
-            dtype=int,
-        )
-    else:
-        merged_cells = np.empty((0, 3), dtype=int)
+    a, b, c = merged_cells.T
+    merged_cells = merged_cells[(a != b) & (a != c) & (b != c)]
     return merged_coords, merged_cells, inverse
 
 
@@ -264,9 +260,8 @@ def _field_to_points(mesh: meshio.Mesh, name: str, *, merge_duplicates: bool = T
         raw_values /= np.maximum(weights[:, None], 1.0)
         return raw_values
 
-    merged_coords, merged_values = _merged_point_field(mesh, name)
-    target_points, _, _ = _triangulation(mesh)
-    return _align_point_field_by_coordinates(merged_coords, merged_values, target_points)
+    # _triangulation uses the same first-occurrence ordering.
+    return _merged_point_field(mesh, name)[1]
 
 
 def _scalar_field(mesh: meshio.Mesh, name: str) -> np.ndarray:
@@ -474,7 +469,7 @@ def _rounded_percentile_max(values, percentile: float, *, floor: float = 0.0, ro
 
 
 def _extract_int_from_name(path: Path, token: str) -> int | None:
-    match = re.search(rf"{token}(\d+)", path.stem)
+    match = re.search(rf"{re.escape(token)}_?(\d+)", path.stem)
     return int(match.group(1)) if match else None
 
 
@@ -482,10 +477,13 @@ def _compute_protocol_von_mises(
     points: np.ndarray,
     cells: np.ndarray,
     displacement: np.ndarray,
-    damage: np.ndarray,
+    mesh: meshio.Mesh,
     young_modulus: float,
     poisson_ratio: float,
 ) -> np.ndarray:
+    """Read effective stress or reconstruct it from legacy plane-strain displacements."""
+    if "sigmaeq" in mesh.point_data or "sigmaeq" in mesh.cell_data:
+        return _scalar_field(mesh, "sigmaeq")
     lam = young_modulus * poisson_ratio / ((1.0 + poisson_ratio) * (1.0 - 2.0 * poisson_ratio))
     shear = young_modulus / (2.0 * (1.0 + poisson_ratio))
 
@@ -497,7 +495,8 @@ def _compute_protocol_von_mises(
     u3 = displacement[cells[:, 2]]
 
     twice_area = (p2[:, 0] - p1[:, 0]) * (p3[:, 1] - p1[:, 1]) - (p3[:, 0] - p1[:, 0]) * (p2[:, 1] - p1[:, 1])
-    twice_area = np.where(np.abs(twice_area) < 1.0e-14, np.sign(twice_area) * 1.0e-14 + 1.0e-14, twice_area)
+    if np.any(twice_area == 0) or not np.isfinite(twice_area).all():
+        raise ValueError("Degenerate or non-finite triangle in stress reconstruction")
 
     d_n1_dx = (p2[:, 1] - p3[:, 1]) / twice_area
     d_n1_dy = (p3[:, 0] - p2[:, 0]) / twice_area
@@ -526,15 +525,13 @@ def _compute_protocol_von_mises(
         0.5 * ((s_xx - s_yy) ** 2 + (s_yy - s_zz) ** 2 + (s_zz - s_xx) ** 2) + 3.0 * s_xy**2
     )
 
-    damage_cell = damage[cells].mean(axis=1)
-    degraded_sigma = np.clip((1.0 - damage_cell) ** 2, 0.0, 1.0) * sigma_vm
+    # Table A.2 defines undamaged stress. Use area weights for legacy P1 cells.
     area = 0.5 * np.abs(twice_area)
-
     weighted = np.zeros(len(points), dtype=float)
     weights = np.zeros(len(points), dtype=float)
-    for local_node in range(3):
-        np.add.at(weighted, cells[:, local_node], degraded_sigma * area)
-        np.add.at(weights, cells[:, local_node], area)
+    for j in range(3):
+        np.add.at(weighted, cells[:, j], sigma_vm * area)
+        np.add.at(weights, cells[:, j], area)
     return weighted / np.maximum(weights, 1.0e-30)
 
 
@@ -617,59 +614,60 @@ def _export_protocol_panel(
     if not snaps:
         raise FileNotFoundError("No protocol snapshots found for panel export.")
 
-    panel_snap = snaps[-1]
+    panel_snap = snaps[0]
     x_bounds, y_bounds = _bounds_from_crop_or_tri(None, None, panel_snap["tri"])
     n_cols = len(row_specs)
-    figure = plt.figure(figsize=(5.4 * n_cols + 0.8, 5.6))
+    figure = plt.figure(figsize=(5.4 * n_cols + 0.8, 5.6 * len(snaps)))
     grid = GridSpec(
-        1,
+        len(snaps),
         n_cols,
         figure=figure,
-        hspace=0.0,
+        hspace=0.30,
         wspace=0.28,
         left=0.05,
         right=0.98,
         top=0.84,
         bottom=0.16,
     )
-    axes = [figure.add_subplot(grid[0, col_index]) for col_index in range(n_cols)]
-    note_text = str(panel_snap.get(note_key, ""))
+    for row_index, panel_snap in enumerate(snaps):
+        axes = [figure.add_subplot(grid[row_index, col_index]) for col_index in range(n_cols)]
+        note_text = str(panel_snap.get(note_key, ""))
 
-    for col_index, (field_key, cmap_name, norm, panel_label, cbar_title) in enumerate(row_specs):
-        ax = axes[col_index]
-        cmap = plt.get_cmap(cmap_name)
-        ax.tripcolor(panel_snap["tri"], panel_snap[field_key], cmap=cmap, norm=norm, shading="gouraud", rasterized=True)
-        if line_segment is not None:
-            (x0, y0), (x1, y1) = line_segment
-            ax.plot([x0, x1], [y0, y1], color="white", linewidth=1.4, solid_capstyle="round")
-        ax.set_xlim(x_bounds)
-        ax.set_ylim(y_bounds)
-        ax.set_aspect("equal")
-        ax.axis("off")
-        ax.add_patch(
-            Rectangle((0, 0), 1, 1, transform=ax.transAxes, fill=False, edgecolor=PANEL_BORDER_COLOR, linewidth=2.3, zorder=20)
-        )
-        ax.set_title(panel_label, fontsize=20, pad=8)
-        if note_text:
-            ax.text(
-                0.50,
-                0.91,
-                note_text,
-                transform=ax.transAxes,
-                ha="center",
-                va="top",
-                fontsize=22,
-                color="white",
-                zorder=25,
+        for col_index, (field_key, cmap_name, norm, panel_label, cbar_title) in enumerate(row_specs):
+            ax = axes[col_index]
+            cmap = plt.get_cmap(cmap_name)
+            ax.tripcolor(panel_snap["tri"], panel_snap[field_key], cmap=cmap, norm=norm, shading="gouraud", rasterized=True)
+            if line_segment is not None:
+                (x0, y0), (x1, y1) = line_segment
+                ax.plot([x0, x1], [y0, y1], color="white", linewidth=1.4, solid_capstyle="round")
+            ax.set_xlim(x_bounds)
+            ax.set_ylim(y_bounds)
+            ax.set_aspect("equal")
+            ax.axis("off")
+            ax.add_patch(
+                Rectangle((0, 0), 1, 1, transform=ax.transAxes, fill=False, edgecolor=PANEL_BORDER_COLOR, linewidth=2.3, zorder=20)
             )
-        colorbar = figure.colorbar(
-            mpl.cm.ScalarMappable(norm=norm, cmap=cmap),
-            ax=ax,
-            orientation="horizontal",
-            fraction=0.05,
-            pad=0.035,
-        )
-        _configure_horizontal_colorbar(colorbar, norm, cbar_title)
+            ax.set_title(panel_label, fontsize=20, pad=8)
+            if note_text:
+                ax.text(
+                    0.50,
+                    0.91,
+                    note_text,
+                    transform=ax.transAxes,
+                    ha="center",
+                    va="top",
+                    fontsize=22,
+                    color="white",
+                    zorder=25,
+                )
+            colorbar = figure.colorbar(
+                mpl.cm.ScalarMappable(norm=norm, cmap=cmap),
+                ax=ax,
+                orientation="horizontal",
+                fraction=0.05,
+                pad=0.035,
+            )
+            _configure_horizontal_colorbar(colorbar, norm, cbar_title)
 
     return _save_figure(figure, output_path)
 
@@ -776,6 +774,28 @@ def _export_scan_panel(
     return _save_figure(figure, output_path)
 
 
+def _protocol_frames(folder, case_name):
+    prefix = f"result_{case_name}_"
+    indexed = list(folder.glob(prefix + "*.vtu"))
+    if not indexed:
+        onset = _first_existing(folder, "result_onset*.vtu")
+        drops = _sorted_matches(folder, "result_drop*.vtu")
+        final = _first_existing(folder, "result_final*.vtu")
+        indexed = [p for p in (onset, *drops, final) if p is not None]
+    ordered = sorted(indexed, key=lambda p: (_extract_int_from_name(p, "step") or float("inf"), p.name))
+    by_step = {}
+    for path in ordered:
+        step = _extract_int_from_name(path, "step")
+        if step not in by_step or "_peak_step" in path.stem:
+            by_step[step] = path
+    ordered = list(by_step.values())
+    peak = next((p for p in ordered if "_peak_step" in p.stem), None)
+    if peak is not None:
+        i = ordered.index(peak)
+        return _unique_paths([ordered[max(0, i-1)], peak, ordered[min(i+1, len(ordered)-1)]])
+    return _select_evenly_spaced(ordered, 3)
+
+
 def _protocol_curve_points(csv_path: Path, step_numbers: list[int | None], *, x_scale: float) -> tuple[list[float], list[float], list[dict[str, object]]]:
     rows = _read_csv_rows(csv_path)
     x_values: list[float] = []
@@ -815,17 +835,12 @@ def export_sent_panels(
     runtime_params_path: Path | None = None,
 ) -> dict[str, str]:
     params = _load_runtime_params(runtime_params_path)
-    young_modulus = float(params.get("E", 210950.0))
+    young_modulus = float(params.get("E", 210000.0))
     poisson_ratio = float(params.get("nu", 0.3))
 
     mesh_path = _first_existing(native_output_dir, "mesh_SENT.msh")
     curve_csv = _first_existing(native_output_dir, "F_u_curve_SENT.csv", "F_u_curve.csv")
-    onset_path = _first_existing(native_output_dir, "result_onset*.vtu")
-    drop_paths = _sorted_matches(native_output_dir, "result_drop*.vtu")
-    final_path = _first_existing(native_output_dir, "result_final*.vtu")
-    snap_paths = _unique_paths([path for path in [onset_path, drop_paths[-1] if drop_paths else None, final_path] if path is not None])
-    if len(snap_paths) < 3:
-        snap_paths = _select_evenly_spaced(_sorted_matches(native_output_dir, "result_*.vtu"), 3)
+    snap_paths = _protocol_frames(native_output_dir, "SENT")
     if not snap_paths:
         raise FileNotFoundError(f"Missing SENT VTK payload in {native_output_dir}")
 
@@ -837,7 +852,7 @@ def export_sent_panels(
         damage = _scalar_field(mesh, "d")
         displacement = _vector_field(mesh, "uh", 2)
         displacement_mag = np.linalg.norm(displacement, axis=1) * 1.0e3
-        von_mises = _compute_protocol_von_mises(points, cells, displacement, damage, young_modulus, poisson_ratio)
+        von_mises = _compute_protocol_von_mises(points, cells, displacement, mesh, young_modulus, poisson_ratio)
         displacement_um = float(np.nanmax(displacement[:, 1]) * 1.0e3)
         snaps.append({"tri": tri, "d": damage, "umag": displacement_mag, "svm": von_mises, "note": rf"$u_y={displacement_um:.2f}\ \mu m$"})
         marker_steps.append(_extract_int_from_name(path, "step"))
@@ -855,7 +870,7 @@ def export_sent_panels(
         row_specs=[
             ("d", "turbo", mpl.colors.Normalize(0.0, 1.0), r"Damage field $d$", "$d$"),
             ("umag", "viridis", mpl.colors.Normalize(0.0, displacement_max), r"Displacement magnitude $|u|$", r"$\mu m$"),
-            ("svm", "plasma", mpl.colors.Normalize(0.0, stress_max), r"Von Mises stress $\sigma_\mathrm{vm}$", "MPa"),
+            ("svm", "plasma", mpl.colors.Normalize(0.0, stress_max), r"Effective von Mises stress $\tilde{\sigma}_\mathrm{eq}$", "MPa"),
         ],
         note_key="note",
         line_segment=((0.0, 0.5), (0.5, 0.5)),
@@ -886,17 +901,12 @@ def export_sens_panels(
     runtime_params_path: Path | None = None,
 ) -> dict[str, str]:
     params = _load_runtime_params(runtime_params_path)
-    young_modulus = float(params.get("E", 210950.0))
+    young_modulus = float(params.get("E", 210000.0))
     poisson_ratio = float(params.get("nu", 0.3))
 
     mesh_path = _first_existing(native_output_dir, "mesh_SENS.msh")
     curve_csv = _first_existing(native_output_dir, "F_u_curve_SENS.csv", "F_u_curve.csv")
-    onset_path = _first_existing(native_output_dir, "result_onset*.vtu")
-    drop_paths = _sorted_matches(native_output_dir, "result_drop*.vtu")
-    final_path = _first_existing(native_output_dir, "result_final*.vtu")
-    snap_paths = _unique_paths([path for path in [onset_path, drop_paths[-1] if drop_paths else None, final_path] if path is not None])
-    if len(snap_paths) < 3:
-        snap_paths = _select_evenly_spaced(_sorted_matches(native_output_dir, "result_*.vtu"), 3)
+    snap_paths = _protocol_frames(native_output_dir, "SENS")
     if not snap_paths:
         raise FileNotFoundError(f"Missing SENS VTK payload in {native_output_dir}")
 
@@ -908,7 +918,7 @@ def export_sens_panels(
         damage = _scalar_field(mesh, "d")
         displacement = _vector_field(mesh, "uh", 2)
         displacement_mag = np.linalg.norm(displacement, axis=1) * 1.0e3
-        von_mises = _compute_protocol_von_mises(points, cells, displacement, damage, young_modulus, poisson_ratio)
+        von_mises = _compute_protocol_von_mises(points, cells, displacement, mesh, young_modulus, poisson_ratio)
         displacement_um = float(np.nanmax(displacement[:, 0]) * 1.0e3)
         snaps.append({"tri": tri, "d": damage, "umag": displacement_mag, "svm": von_mises, "note": rf"$u_x={displacement_um:.2f}\ \mu m$"})
         marker_steps.append(_extract_int_from_name(path, "step"))
@@ -926,7 +936,7 @@ def export_sens_panels(
         row_specs=[
             ("d", "turbo", mpl.colors.Normalize(0.0, 1.0), r"Damage field $d$", "$d$"),
             ("umag", "viridis", mpl.colors.Normalize(0.0, displacement_max), r"Displacement magnitude $|u|$", r"$\mu m$"),
-            ("svm", "plasma", mpl.colors.Normalize(0.0, stress_max), r"Von Mises stress $\sigma_\mathrm{vm}$", "MPa"),
+            ("svm", "plasma", mpl.colors.Normalize(0.0, stress_max), r"Effective von Mises stress $\tilde{\sigma}_\mathrm{eq}$", "MPa"),
         ],
         note_key="note",
         line_segment=((0.0, 0.5), (0.5, 0.5)),
@@ -974,13 +984,15 @@ def export_tpb_panels(
     crop_y = (ymin, ymax)
 
     snaps: list[dict[str, object]] = []
-    for path in _select_evenly_spaced(cycle_paths, 4):
+    targets = [p for p in cycle_paths if _extract_int_from_name(p, "cycle") in (1, 120, 280, 400)]
+    for path in targets if len(targets) == 4 else _select_evenly_spaced(cycle_paths, 4):
         mesh = read_mesh_cached(path)
         _, _, tri = _triangulation(mesh, xlim=crop_x, ylim=crop_y)
-        s_field = _scalar_field(mesh, "s")
-        fdeg = _scalar_field(mesh, "Fdeg")
+        keys = mesh.point_data.keys() | mesh.cell_data.keys()
+        damage = _scalar_field(mesh, "d") if "d" in keys else 1.0 - _scalar_field(mesh, "s")
+        fdeg = _scalar_field(mesh, "falpha" if "falpha" in keys else "Fdeg")
         cycle = _extract_int_from_name(path, "cycle")
-        snaps.append({"tri": tri, "d": np.clip(1.0 - s_field, 0.0, 1.0), "fdeg": fdeg, "note": f"N = {cycle or 0}"})
+        snaps.append({"tri": tri, "d": np.clip(damage, 0.0, 1.0), "fdeg": fdeg, "note": f"N = {cycle or 0}"})
 
     outputs: dict[str, str] = {}
     if mesh_path is not None:
@@ -1090,15 +1102,12 @@ def export_offset_double_notch_panels(
     case_rows: list[dict[str, object]] = []
     column_titles: list[str] | None = None
     for case_dir in case_dirs:
-        preferred_paths = [
-            _first_existing(case_dir, "result_bridge20*.vtu"),
-            _first_existing(case_dir, "result_bridge50*.vtu"),
-            _first_existing(case_dir, "result_bridge80*.vtu"),
-            _first_existing(case_dir, "result_final*.vtu"),
-        ]
-        snap_paths = [path for path in preferred_paths if path is not None]
+        preferred_paths = [case_dir / f"result_cycle{cycle:04d}.vtu" for cycle in (20, 120, 220)]
+        preferred_paths.append(case_dir / "result_final.vtu")
+        snap_paths = [p for p in preferred_paths if p.exists()]
         if len(snap_paths) < 4:
-            snap_paths = _select_evenly_spaced(_sorted_matches(case_dir, "result_*.vtu"), 4)
+            available = sorted(case_dir.glob("result_*.vtu"), key=lambda p: _extract_int_from_name(p, "cycle") or float("inf"))
+            snap_paths = _select_evenly_spaced(available, 4)
         snaps: list[dict[str, object]] = []
         current_titles: list[str] = []
         for path in snap_paths:
@@ -1210,6 +1219,8 @@ def export_fang2019_panels(
             title = "Final" if "final" in path.stem else path.stem.replace("result_", "").replace("_", " ")
             titles.append(title.title())
             snaps.append({"tri": tri, "d": damage, "epspeq": epspeq, "note": note})
+        if not snaps:
+            raise FileNotFoundError(f"Missing snapshots for {case_dir.name}")
         epspeq_samples.append(snaps[-1]["epspeq"])
         if col_titles is None and titles:
             col_titles = titles
@@ -1318,6 +1329,8 @@ def export_double_notched_panels(
             displacement = _vector_field(mesh, "u", 2)
             titles.append("Final" if "final" in path.stem else path.stem.replace("result_", "").replace("_", " ").title())
             snaps.append({"tri": tri, "d": damage, "epspeq": epspeq, "note": rf"$u = {float(np.nanmax(displacement[:, 1])):.3f}$ mm"})
+        if not snaps:
+            raise FileNotFoundError(f"Missing snapshots for {case_dir.name}")
         epspeq_samples.append(snaps[-1]["epspeq"])
         if col_titles is None and titles:
             col_titles = titles
@@ -1371,15 +1384,6 @@ def export_double_notched_panels(
 def _fatigue_degradation(alpha_bar: np.ndarray, alpha_t: float) -> np.ndarray:
     alpha_t = max(float(alpha_t), 1.0e-12)
     return np.where(alpha_bar <= alpha_t, 1.0, (2.0 * alpha_t / (alpha_bar + alpha_t)) ** 2)
-
-
-def _nearest_regular_path(regular_paths: list[Path], target_cycle: int) -> Path | None:
-    if not regular_paths:
-        return None
-    return min(
-        regular_paths,
-        key=lambda path: abs((_extract_int_from_name(path, "N") or target_cycle) - target_cycle),
-    )
 
 
 def _export_sent_fatigue_main_panel(
@@ -1442,7 +1446,7 @@ def export_sent_fatigue_panels(
     cycle_csv = _first_existing(native_output_dir, "cycle_summary.csv")
     milestone_paths = sorted((path for path in native_output_dir.glob("result_a*_N*.vtu") if path.is_file()), key=_natural_sort_key)
     regular_paths = sorted((path for path in native_output_dir.glob("result_N*.vtu") if path.is_file()), key=_natural_sort_key)
-    selected_milestones = _select_evenly_spaced(milestone_paths, 4)
+    selected_milestones = _select_evenly_spaced(milestone_paths or regular_paths, 4)
     if not selected_milestones:
         raise FileNotFoundError(f"Missing SENT fatigue milestone VTK files in {native_output_dir}")
 
@@ -1454,31 +1458,41 @@ def export_sent_fatigue_panels(
     column_titles: list[str] = []
     for milestone_path in selected_milestones:
         cycle = _extract_int_from_name(milestone_path, "N") or 0
-        crack_extension = (_extract_int_from_name(milestone_path, "a") or 0) / 1000.0
-        regular_path = _nearest_regular_path(regular_paths, cycle)
         milestone_mesh = read_mesh_cached(milestone_path)
         milestone_points, _, tri = _triangulation(milestone_mesh, xlim=crop_x, ylim=crop_y)
-        sigma_mesh = read_mesh_cached(regular_path) if regular_path is not None else milestone_mesh
-        sigma_points, _, _ = _triangulation(sigma_mesh)
-        sigmaeq = _align_point_field_by_coordinates(sigma_points, _scalar_field(sigma_mesh, "sigmaeq"), milestone_points)
+        sigmaeq = None
+        if "sigmaeq" in milestone_mesh.point_data or "sigmaeq" in milestone_mesh.cell_data:
+            sigmaeq = _scalar_field(milestone_mesh, "sigmaeq")
+        else:
+            match = next((p for p in regular_paths if _extract_int_from_name(p, "N") == cycle), None)
+            if match is not None:
+                sigma_mesh = read_mesh_cached(match)
+                sigma_points, _, _ = _triangulation(sigma_mesh)
+                sigmaeq = _align_point_field_by_coordinates(
+                    sigma_points, _scalar_field(sigma_mesh, "sigmaeq"), milestone_points
+                )
         alpha_bar = _scalar_field(milestone_mesh, "alpha_bar")
         epspeq = _scalar_field(milestone_mesh, "epspeq")
         snaps.append(
             {
                 "tri": tri,
                 "d": _scalar_field(milestone_mesh, "d"),
-                "fatigue": _fatigue_degradation(alpha_bar, alpha_t),
+                "fatigue": (_scalar_field(milestone_mesh, "falpha")
+                            if "falpha" in milestone_mesh.point_data or "falpha" in milestone_mesh.cell_data
+                            else _fatigue_degradation(alpha_bar, alpha_t)),
                 "epspeq": epspeq,
                 "sigmaeq": sigmaeq,
                 "note": f"N = {cycle}",
             }
         )
-        sigma_samples.append(sigmaeq)
+        if sigmaeq is not None:
+            sigma_samples.append(sigmaeq)
         epspeq_samples.append(epspeq)
-        column_titles.append(rf"$\Delta a \approx {crack_extension:.2f}$ mm")
+        column_titles.append(f"N = {cycle}")
 
     epspeq_max = _rounded_percentile_max(np.concatenate(epspeq_samples), 99.0, floor=1.0e-6)
-    sigma_max = _rounded_percentile_max(np.concatenate(sigma_samples), 99.0, floor=1.0e-6)
+    sigma_max = (_rounded_percentile_max(np.concatenate(sigma_samples), 99.0, floor=1.0e-6)
+                 if len(sigma_samples) == len(snaps) else None)
     outputs: dict[str, str] = {}
     if mesh_path is not None:
         outputs["mesh_overview"] = str(_export_geometry_gallery(output_dir / "sent_fatigue_mesh_overview.png", "SENT fatigue mesh overview", [("SENT", mesh_path)]))
@@ -1504,7 +1518,7 @@ def export_sent_fatigue_panels(
                 ("d", "turbo", mpl.colors.Normalize(0.0, 1.0), "$d$", "$d$"),
                 ("fatigue", "RdYlBu", mpl.colors.Normalize(0.0, 1.0), r"$f(\bar{\alpha})$", r"$f(\bar{\alpha})$"),
                 ("epspeq", "plasma", mpl.colors.Normalize(0.0, epspeq_max), r"$\varepsilon^p_\mathrm{eq}$", r"$\varepsilon^p_\mathrm{eq}$"),
-                ("sigmaeq", "viridis", mpl.colors.Normalize(0.0, sigma_max), r"$\sigma_\mathrm{eq}$", "MPa"),
+                *([("sigmaeq", "viridis", mpl.colors.Normalize(0.0, sigma_max), r"$\sigma_\mathrm{eq}$", "MPa")] if sigma_max is not None else []),
             ],
             xlim=crop_x,
             ylim=crop_y,
@@ -1514,9 +1528,10 @@ def export_sent_fatigue_panels(
 
 
 def _central_rate(cycles: np.ndarray, crack_values: np.ndarray, cycle: int) -> tuple[float, float]:
-    if len(cycles) == 0:
-        return 0.0, 0.0
-    index = int(np.argmin(np.abs(cycles - cycle)))
+    found = np.flatnonzero(cycles == cycle)
+    if len(found) != 1 or len(crack_values) != len(cycles) or np.any(np.diff(cycles) <= 0):
+        raise ValueError(f"Missing or ambiguous CT history at cycle {cycle}")
+    index = int(found[0])
     crack_extension = float(crack_values[index])
     if 0 < index < len(cycles) - 1:
         rate = float((crack_values[index + 1] - crack_values[index - 1]) / (cycles[index + 1] - cycles[index - 1]))
@@ -1537,14 +1552,24 @@ def export_ct_fatigue_panels(
     del runtime_params_path
     mesh_path = _first_existing(native_output_dir, "CT_mesh.msh")
     cycle_csv = _first_existing(native_output_dir, "cycle_summary.csv")
-    milestone_paths = sorted((path for path in native_output_dir.glob("result_da*_cycle*.vtu") if path.is_file()), key=_natural_sort_key)
-    selected_milestones = _select_evenly_spaced(milestone_paths, 4)
+    if cycle_csv is None:
+        raise FileNotFoundError("Missing CT cycle_summary.csv")
+    rows = _read_csv_rows(cycle_csv)
+    cycles = np.array([int(row["cycle"]) for row in rows])
+    crack_values = np.array([float(row["delta_a_mm"]) for row in rows])
+    if not len(cycles):
+        raise ValueError("Empty CT history")
+    targets = [native_output_dir / f"result_cycle{n:05d}.vtu" for n in (4000, 8000, 12000, 16000)]
+    selected_milestones = [p for p in targets if p.is_file() and _extract_int_from_name(p, "cycle") in cycles]
+    if len(selected_milestones) < 4:
+        by_cycle = {n: p for p in sorted(native_output_dir.glob("result_*cycle*.vtu"))
+                    if (n := _extract_int_from_name(p, "cycle")) is not None}
+        final = native_output_dir / "result_final.vtu"
+        if final.exists():
+            by_cycle.setdefault(int(cycles[-1]), final)
+        selected_milestones = _select_evenly_spaced([by_cycle[n] for n in sorted(by_cycle) if n in cycles], 4)
     if not selected_milestones:
-        raise FileNotFoundError(f"Missing CT fatigue milestone VTK files in {native_output_dir}")
-
-    cycle_rows = _read_csv_rows(cycle_csv) if cycle_csv is not None else []
-    cycles = np.array([int(float(row["cycle"])) for row in cycle_rows if row.get("cycle")], dtype=int) if cycle_rows else np.array([], dtype=int)
-    crack_values = np.array([float(row["delta_a_mm"]) for row in cycle_rows if row.get("delta_a_mm")], dtype=float) if cycle_rows else np.array([], dtype=float)
+        raise FileNotFoundError("No CT snapshots match the cycle history")
 
     sample_mesh = read_mesh_cached(selected_milestones[0])
     sample_points = np.asarray(sample_mesh.points[:, :2], dtype=float)
@@ -1559,14 +1584,14 @@ def export_ct_fatigue_panels(
     for path in selected_milestones:
         mesh = read_mesh_cached(path)
         _, _, tri = _triangulation(mesh, triangle_filter=upper_half_filter)
-        cycle = _extract_int_from_name(path, "cycle") or 0
+        cycle = _extract_int_from_name(path, "cycle") or int(cycles[-1])
         crack_extension, rate = _central_rate(cycles, crack_values, cycle)
-        damage = _scalar_field(mesh, "s")
+        damage = _scalar_field(mesh, "d" if "d" in mesh.point_data or "d" in mesh.cell_data else "s")
         snaps.append(
             {
                 "tri": tri,
                 "damage": damage,
-                "note": rf"$\Delta a={crack_extension:.2f}$ mm" + "\n" + rf"$\mathrm{{d}}a/\mathrm{{d}}N={rate:.4f}$ mm/cycle",
+                "note": f"N = {cycle:,}  ·  Δa = {crack_extension:.3g} mm" + (f"\nda/dN = {rate:.3g} mm/cycle" if len(cycles)>1 else ""),
             }
         )
 

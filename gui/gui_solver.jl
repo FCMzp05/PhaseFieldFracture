@@ -1,3 +1,5 @@
+# Elastic GUI driver. Keep the AT2 equations and boundary masks aligned with Appendix A.3.
+
 using Gmsh: gmsh
 using Gridap
 using Gridap.Geometry
@@ -8,7 +10,7 @@ using Gridap.Algebra
 using GridapGmsh
 using LinearAlgebra
 using Printf
-
+import JSON
 ENV["GKSwstype"] = "100"
 using Plots
 gr(show=false)
@@ -39,14 +41,12 @@ const ENABLE_PNG = true
 const F_STOP_TOL = 1.0e-3
 const VTK_ONSET_LEVEL = 0.999
 const VTK_FORCE_DROP_LEVELS = (0.75, 0.50, 0.25)
-const REFINE_XMIN_SENT = 0.45
 const REFINE_XMAX_SENT = 1.00
-const REFINE_YMIN_SENT = 0.40
-const REFINE_YMAX_SENT = 0.60
-const REFINE_XMIN_SENS = 0.49
+const REFINE_YMIN_SENT = 0.35
+const REFINE_YMAX_SENT = 0.65
 const REFINE_XMAX_SENS = 1.00
 const REFINE_YMIN_SENS = 0.00
-const REFINE_YMAX_SENS = 0.55
+const REFINE_YMAX_SENS = 1.0
 
 abstract type AbstractCaseParams end
 
@@ -95,6 +95,7 @@ struct RunConfig
     mesh_file::String
     python_executable::String
     params::CaseParams
+    split::Symbol
 end
 
 case_name(::SentParams) = CASE_SENT
@@ -138,14 +139,13 @@ function configure_runtime_parallelism()
 end
 
 function parse_flat_json(path::String)
-    text = read(path, String)
-    pairs = Dict{String,String}()
-    for m in eachmatch(r"\"([^\"]+)\"\s*:\s*([^,\}\n]+)", text)
-        key = m.captures[1]
-        raw = strip(m.captures[2])
-        pairs[key] = replace(raw, "\"" => "")
+    data = JSON.parsefile(path; dicttype=Dict{String,Any})
+    data isa AbstractDict || error("Expected a JSON object")
+    if haskey(data, "common") && haskey(data, "cases")
+        selected = uppercase(get(data, "case_name", CASE_SENT))
+        data = merge(data["common"], data["cases"][selected], Dict("case_name"=>selected, "run_mode"=>"mesh"))
     end
-    return pairs
+    return Dict{String,String}(k=>string(v) for (k,v) in data)
 end
 
 function require_key(data::Dict{String,String}, key::String)
@@ -207,15 +207,19 @@ function parse_params(path::String)
     output_dir = get(data, "output_dir", DEFAULT_OUTPUT_DIR)
     mesh_file = get(data, "mesh_file", "")
     python_executable = get(data, "python_executable", "python3")
-    return RunConfig(selected_case, run_mode, run_id, run_dir, output_dir, mesh_file, python_executable, params)
+    energy_split = Symbol(lowercase(get(data, "split", "amor")))
+    energy_split in (:amor, :spectral) || error("Unknown energy split")
+    return RunConfig(selected_case, run_mode, run_id, run_dir, output_dir, mesh_file, python_executable, params, energy_split)
 end
 
 function validate_common_params(params::CaseParams)
     params.W > 0 || error("W must be > 0")
     params.H > 0 || error("H must be > 0")
     0.0 < params.a0 < params.W || error("a0 must be in (0, W)")
+    params.eta_k >= 0 || error("eta_k must be nonnegative")
+    params.h_fine < params.H || error("Notch width must be smaller than H")
     params.E > 0 || error("E must be > 0")
-    0.0 < params.nu < 0.5 || error("nu must be in (0, 0.5)")
+    -1.0 < params.nu < 0.5 || error("nu must be in (-1, 0.5)")
     params.Gc > 0 || error("Gc must be > 0")
     params.l0 > 0 || error("l0 must be > 0")
     params.h_fine > 0 || error("h_fine must be > 0")
@@ -287,22 +291,105 @@ end
 
 maybe_stopped() = isfile(STOP_FLAG_PATH)
 
-@inline function miehe_psi_plus(ε_2d::SymTensorValue{2,Float64,3}, λ_val::Float64, G_val::Float64)
-    ε11 = ε_2d[1,1]
-    ε22 = ε_2d[2,2]
-    ε12 = ε_2d[1,2]
-    avg = 0.5 * (ε11 + ε22)
-    dif = 0.5 * (ε11 - ε22)
-    rad = sqrt(dif^2 + ε12^2)
-    ε1 = avg + rad
-    ε2 = avg - rad
-    ε3 = 0.0
-    trp = max(ε1 + ε2 + ε3, 0.0)
-    return 0.5 * λ_val * trp^2 +
-           G_val * (max(ε1, 0.0)^2 + max(ε2, 0.0)^2 + max(ε3, 0.0)^2)
+# Plane strain constrains total ε33, not the plastic or elastic parts.
+@inline function amor_energy(e, λ, G, e33=0.0)
+    t = e[1,1] + e[2,2] + e33
+    m = t / 3
+    dev2 = (e[1,1]-m)^2 + (e[2,2]-m)^2 + (e33-m)^2 + 2 * e[1,2]^2
+    return (λ + 2G/3) * max(t, 0.0)^2 / 2 + G * dev2
 end
 
-@inline g_deg(d::Float64, eta_k::Float64) = (1.0 - clamp(d, 0.0, 1.0))^2 + eta_k
+# Table A.2 uses effective stress. The hydrostatic part cancels in Eq. (21).
+@inline function effective_mises(e, G, e33=0.0)
+    x, y = e[1,1], e[2,2]
+    return G * sqrt(2 * ((x-y)^2 + (y-e33)^2 + (e33-x)^2 + 6*e[1,2]^2))
+end
+
+function elastic_fields(d, u, history, G)
+    q(e) = effective_mises(e, G)
+    return ["d"=>d, "u"=>u, "uh"=>u, "H"=>history, "sigmaeq"=>q ∘ symmetric_gradient(u)]
+end
+
+# For prescribed displacements proportional to one scalar load and no
+# tractions, u / load is a valid virtual displacement of unit amplitude.
+function conjugate_force(uh, stress, load, dΩ)
+    load > 0 || throw(ArgumentError("Expected a positive displacement"))
+    force = sum(∫(stress ⊙ symmetric_gradient(uh)) * dΩ) / load
+    isfinite(force) || error("Non-finite reaction")
+    return force
+end
+
+function monotone_loads(limit, increment; coarse_steps=0, coarse_increment=increment)
+    limit > 0 && increment > 0 && coarse_increment > 0 && coarse_steps >= 0 ||
+        throw(ArgumentError("Invalid displacement schedule"))
+    n = min(coarse_steps, ceil(Int,limit / coarse_increment))
+    loads = [min(i * coarse_increment,limit) for i in 1:n]
+    start = isempty(loads) ? 0.0 : last(loads)
+    extra = max(0, ceil(Int,(limit-start)/increment))
+    append!(loads, (min(start + i*increment,limit) for i in 1:extra))
+    if length(loads) > 1 && abs(loads[end-1]-limit) <= 8eps(float(limit))
+        pop!(loads)
+    end
+    loads[end] = limit
+    return loads
+end
+
+@inline function elastic_drive(e, λ, G, split)
+    split == :amor && return amor_energy(e, λ, G)
+    split == :spectral || error("Unknown energy split: $split")
+    mean = (e[1,1] + e[2,2]) / 2
+    radius = hypot((e[1,1] - e[2,2]) / 2, e[1,2])
+    return λ/2 * max(2mean, 0.0)^2 +
+           G * (max(mean + radius, 0.0)^2 + max(mean - radius, 0.0)^2)
+end
+
+function elastic_increment(dh, history, U_u, V_u, U_d, V_d, Ω, dΩ, points, C,
+                           load, λ, G, gc, ell, eta, split; stopped=()->false)
+    degradation(z) = (1 - z)^2 + eta
+    function equilibrium(d)
+        g = degradation ∘ d
+        a(u,v) = ∫(g * ((C ⊙ symmetric_gradient(u)) ⊙ symmetric_gradient(v))) * dΩ
+        b(v) = ∫(VectorValue(0.0,0.0) ⋅ v) * dΩ
+        solve(AffineFEOperator(a,b,U_u,V_u))
+    end
+    # P1 triangles have constant strain. Hold the committed history fixed
+    # during the staggered solve, then update it at equilibrium.
+    trial_history = similar(history)
+    function driving!(u)
+        strains = evaluate(symmetric_gradient(u),points)
+        for i in eachindex(history)
+            trial_history[i] = max(history[i],elastic_drive(strains[i][1],λ,G,split))
+        end
+        CellField(trial_history,Ω)
+    end
+    lower = get_free_dof_values(dh)
+    previous_u = nothing
+    for iteration in 1:2500
+        stopped() && return nothing
+        uh = equilibrium(dh)
+        H = driving!(uh)
+        a(d,q) = ∫((gc/ell + 2H)*d*q + gc*ell*(∇(d) ⋅ ∇(q))) * dΩ
+        b(q) = ∫(2H*q) * dΩ
+        candidate = solve(AffineFEOperator(a,b,U_d,V_d))
+        values = get_free_dof_values(candidate)
+        all(isfinite,values) || error("Non-finite phase field at displacement $load")
+        values .= clamp.(values,lower,1.0)
+        u = get_free_dof_values(uh)
+        du = isnothing(previous_u) ? Inf : norm(u-previous_u)/max(norm(u),eps())
+        dd = norm(values-get_free_dof_values(dh))/max(norm(values),eps())
+        dh = FEFunction(U_d,values)
+        if max(du,dd) < 1e-3
+            uh = equilibrium(dh)
+            H = driving!(uh)
+            stress = (degradation ∘ dh) * (C ⊙ symmetric_gradient(uh))
+            reaction = conjugate_force(uh,stress,load,dΩ)
+            copyto!(history,trial_history)
+            return uh,dh,H,reaction
+        end
+        previous_u = u
+    end
+    error("Staggered solve did not converge at displacement $load mm")
+end
 
 function elastic_stiffness(λ_val::Float64, G_val::Float64)
     return SymFourthOrderTensorValue(
@@ -356,7 +443,7 @@ function create_mesh(params::SentParams)
     gmsh.model.mesh.field.add("Box", 1)
     gmsh.model.mesh.field.setNumber(1, "VIn", params.h_fine)
     gmsh.model.mesh.field.setNumber(1, "VOut", params.h_coarse)
-    gmsh.model.mesh.field.setNumber(1, "XMin", REFINE_XMIN_SENT * params.W)
+    gmsh.model.mesh.field.setNumber(1, "XMin", max(0.0, params.a0 - 0.05 * params.W))
     gmsh.model.mesh.field.setNumber(1, "XMax", REFINE_XMAX_SENT * params.W)
     gmsh.model.mesh.field.setNumber(1, "YMin", REFINE_YMIN_SENT * params.H)
     gmsh.model.mesh.field.setNumber(1, "YMax", REFINE_YMAX_SENT * params.H)
@@ -424,10 +511,10 @@ function create_mesh(params::SensParams)
     gmsh.model.mesh.field.add("Box", 1)
     gmsh.model.mesh.field.setNumber(1, "VIn", params.h_fine)
     gmsh.model.mesh.field.setNumber(1, "VOut", params.h_coarse)
-    gmsh.model.mesh.field.setNumber(1, "XMin", REFINE_XMIN_SENS)
-    gmsh.model.mesh.field.setNumber(1, "XMax", REFINE_XMAX_SENS)
+    gmsh.model.mesh.field.setNumber(1, "XMin", max(0.0, params.a0 - 0.01 * params.W))
+    gmsh.model.mesh.field.setNumber(1, "XMax", REFINE_XMAX_SENS * params.W)
     gmsh.model.mesh.field.setNumber(1, "YMin", REFINE_YMIN_SENS)
-    gmsh.model.mesh.field.setNumber(1, "YMax", REFINE_YMAX_SENS)
+    gmsh.model.mesh.field.setNumber(1, "YMax", REFINE_YMAX_SENS * params.H)
     gmsh.model.mesh.field.setAsBackgroundMesh(1)
 
     gmsh.option.setNumber("Mesh.Algorithm", 6)
@@ -594,7 +681,7 @@ function write_live_previews(
     temp_base = endswith(primary_output, ".png") ? replace(primary_output, r"\.png$" => "_preview_tmp") : primary_output * "_preview_tmp"
     temp_vtu = temp_base * ".vtu"
     try
-        write_paraview_vtk(Ω, temp_base, cellfields=["d" => dh, "uh" => uh, "H" => H_fe])
+        write_paraview_vtk(Ω, temp_base, cellfields=elastic_fields(dh, uh, H_fe, shear_mat(params)))
         render_live_previews(
             temp_vtu;
             damage_output=damage_output,
@@ -632,7 +719,7 @@ function run_mesh_stage(params::CaseParams)
     emit_line("DONE")
 end
 
-function run_compute_stage(params::SentParams, mesh_file::String, python_executable::String)
+function run_compute_stage(params::SentParams, mesh_file::String, python_executable::String, split::Symbol=:amor)
     validate_params(params)
     prepare_compute_output_dir(CASE_SENT)
     csv_path = init_live_csv(CASE_SENT)
@@ -640,7 +727,6 @@ function run_compute_stage(params::SentParams, mesh_file::String, python_executa
     λ_val = lambda_mat(params)
     G_val = shear_mat(params)
     C_elastic = elastic_stiffness(λ_val, G_val)
-    ε_op = symmetric_gradient
 
     isfile(mesh_file) || error("mesh_file does not exist: " * mesh_file)
 
@@ -656,34 +742,26 @@ function run_compute_stage(params::SentParams, mesh_file::String, python_executa
     order = 1
     reffe_u = ReferenceFE(lagrangian, VectorValue{2,Float64}, order)
     reffe_d = ReferenceFE(lagrangian, Float64, order)
-    reffe_dg = ReferenceFE(lagrangian, Float64, 0)
 
     V_u = TestFESpace(model, reffe_u, conformity=:H1,
                       dirichlet_tags=["bottom", "top"],
                       dirichlet_masks=[(true, true), (true, true)])
     V_d = TestFESpace(model, reffe_d, conformity=:H1)
     U_d = TrialFESpace(V_d)
-    V_dg = FESpace(model, reffe_dg, conformity=:L2)
 
     dh = interpolate_everywhere(x -> 0.0, U_d)
     H_vals = zeros(n_cells)
-    H_fe = FEFunction(V_dg, H_vals)
+    H_fe = CellField(H_vals, Ω)
     quad_cache = CellQuadrature(Ω, 2)
     cell_pts = get_cell_points(quad_cache)
-
-    Γ_top = BoundaryTriangulation(model; tags=["top"])
-    dΓ_top = Measure(Γ_top, 2)
-    n_top = get_normal_vector(Γ_top)
-    e_axis = VectorValue(0.0, 1.0)
 
     u_history = Float64[]
     F_kN_history = Float64[]
 
-    total_est_steps = params.N_steps_coarse + ceil(Int, max(params.u_end - params.N_steps_coarse * params.du_coarse, 0.0) / params.du_fine)
-    total_est_steps = max(total_est_steps, 1)
-
-    step = 0
-    u_current = 0.0
+    loads = monotone_loads(params.u_end, params.du_fine; coarse_steps=params.N_steps_coarse, coarse_increment=params.du_coarse)
+    total_est_steps = length(loads)
+    previous_frame = peak_frame = before_peak = nothing
+    peak_force = -Inf
     next_vtk_level = 1
     crack_started = false
     F_onset = 0.0
@@ -692,93 +770,33 @@ function run_compute_stage(params::SentParams, mesh_file::String, python_executa
 
     emit_info("Solver loop entered")
 
-    while u_current < params.u_end
+    for (step,u_current) in enumerate(loads)
         if maybe_stopped()
             emit_info("Stopped by user")
             emit_line("DONE")
             return
         end
-
-        step += 1
-        Δu = step <= params.N_steps_coarse ? params.du_coarse : params.du_fine
-        u_current = min(u_current + Δu, params.u_end)
-
         u_bc_bottom(x) = VectorValue(0.0, 0.0)
         u_bc_top(x) = VectorValue(0.0, u_current)
         U_u = TrialFESpace(V_u, [u_bc_bottom, u_bc_top])
 
-        min_stagger = 2
-        max_stagger = 20
-        stagger_tol = 1e-4
-        d_old = dh
-        uh = nothing
-        H_prev_vals = copy(H_vals)
-        H_step_vals = copy(H_vals)
-        H_step_fe = H_fe
-        u_err = Inf
-        d_err = Inf
-        u_prev_vals = nothing
-
-        for stagger_iter in 1:max_stagger
-            if maybe_stopped()
-                emit_info("Stopped by user during stagger iteration")
-                emit_line("DONE")
-                return
-            end
-
-            g_d = x -> g_deg(dh(x), params.eta_k)
-            a_u(u, v) = ∫( g_d * (C_elastic ⊙ ε_op(u) ⊙ ε_op(v)) )dΩ
-            l_u(v) = ∫( VectorValue(0.0, 0.0) ⋅ v )dΩ
-            op_u = AffineFEOperator(a_u, l_u, U_u, V_u)
-            uh = solve(op_u)
-
-            u_curr_vals = copy(get_free_dof_values(uh))
-            if stagger_iter > 1
-                u_err = norm(u_curr_vals .- u_prev_vals) / (norm(u_curr_vals) + 1e-15)
-            end
-            u_prev_vals = u_curr_vals
-
-            ε_qp = evaluate(ε_op(uh), cell_pts)
-            psi_qp = zeros(n_cells)
-            for ic in 1:n_cells
-                psi_max = 0.0
-                for iq in 1:length(ε_qp[ic])
-                    psi_max = max(psi_max, miehe_psi_plus(ε_qp[ic][iq], λ_val, G_val))
-                end
-                psi_qp[ic] = psi_max
-            end
-            H_step_vals .= max.(H_prev_vals, psi_qp)
-            H_step_fe = FEFunction(V_dg, H_step_vals)
-
-            a_d(d, q) = ∫( (params.Gc / params.l0 + 2.0 * H_step_fe) * d * q
-                         + params.Gc * params.l0 * (∇(d) ⋅ ∇(q)) )dΩ
-            l_d(q) = ∫( (2.0 * H_step_fe) * q )dΩ
-            op_d = AffineFEOperator(a_d, l_d, U_d, V_d)
-            dh_new = solve(op_d)
-
-            d_vals_new = get_free_dof_values(dh_new)
-            d_vals_prev = get_free_dof_values(d_old)
-            d_vals_new .= max.(d_vals_new, d_vals_prev)
-            d_vals_new .= clamp.(d_vals_new, 0.0, 1.0)
-            dh_new = FEFunction(U_d, d_vals_new)
-
-            Δd_norm = norm(get_free_dof_values(dh_new) .- get_free_dof_values(dh))
-            d_norm = norm(get_free_dof_values(dh_new)) + 1e-15
-            d_err = Δd_norm / d_norm
-            dh = dh_new
-
-            if stagger_iter >= min_stagger && max(u_err, d_err) < stagger_tol
-                break
-            end
+        solution = elastic_increment(dh, H_vals, U_u, V_u, U_d, V_d, Ω, dΩ, cell_pts,
+            C_elastic, u_current, λ_val, G_val, params.Gc, params.l0, params.eta_k, split;
+            stopped=maybe_stopped)
+        if isnothing(solution)
+            emit_info("Stopped by user")
+            emit_line("DONE")
+            return
         end
-
-        H_vals .= H_step_vals
-        H_fe = H_step_fe
-
-        g_d = x -> g_deg(dh(x), params.eta_k)
-        σ_deg = g_d * (C_elastic ⊙ ε_op(uh))
-        traction_top = σ_deg ⋅ n_top
-        F_axis = sum(∫( traction_top ⋅ e_axis )dΓ_top)
+        uh, dh, H_fe, F_axis = solution
+        if SAVE_VTK
+            frame = (;step, uh, dh, H_fe)
+            if F_axis > peak_force
+                peak_force = F_axis
+                before_peak, peak_frame = previous_frame, frame
+            end
+            previous_frame = frame
+        end
         F_kN = F_axis * 1e-3
         d_max = maximum(get_free_dof_values(dh))
         time_s = time() - run_t0
@@ -794,7 +812,7 @@ function run_compute_stage(params::SentParams, mesh_file::String, python_executa
             crack_started = true
             F_onset = max(F_axis, F_STOP_TOL)
             fname = joinpath(OUTPUT_DIR, vtk_filename(CASE_SENT, @sprintf("onset_step%04d", step)))
-            write_paraview_vtk(Ω, fname, cellfields=["d" => dh, "uh" => uh, "H" => H_fe])
+            write_paraview_vtk(Ω, fname, cellfields=elastic_fields(dh, uh, H_fe, shear_mat(params)))
             emit_line("VTK " * abspath(fname * ".vtu"))
         end
 
@@ -802,12 +820,12 @@ function run_compute_stage(params::SentParams, mesh_file::String, python_executa
               F_axis <= VTK_FORCE_DROP_LEVELS[next_vtk_level] * F_onset
             target_ratio = VTK_FORCE_DROP_LEVELS[next_vtk_level]
             fname = joinpath(OUTPUT_DIR, vtk_filename(CASE_SENT, @sprintf("drop%02d_step%04d", round(Int, 100 * target_ratio), step)))
-            write_paraview_vtk(Ω, fname, cellfields=["d" => dh, "uh" => uh, "H" => H_fe])
+            write_paraview_vtk(Ω, fname, cellfields=elastic_fields(dh, uh, H_fe, shear_mat(params)))
             emit_line("VTK " * abspath(fname * ".vtu"))
             next_vtk_level += 1
         end
 
-        if ENABLE_PNG && (step == 1 || step % params.snapshot_every == 0 || d_max > 0.95 || u_current >= params.u_end)
+        if ENABLE_PNG && (step == 1 || step % params.snapshot_every == 0 || u_current >= params.u_end)
             png_path = joinpath(OUTPUT_DIR, snapshot_name(CASE_SENT, step))
             displacement_png_path = joinpath(OUTPUT_DIR, displacement_snapshot_name(CASE_SENT, step))
             von_mises_png_path = joinpath(OUTPUT_DIR, von_mises_snapshot_name(CASE_SENT, step))
@@ -835,8 +853,14 @@ function run_compute_stage(params::SentParams, mesh_file::String, python_executa
     end
 
     if SAVE_VTK && uh !== nothing
+        for (tag, frame) in (("prepeak",before_peak),("peak",peak_frame))
+            isnothing(frame) && continue
+            name = vtk_filename(case_name(params), @sprintf("%s_step%06d",tag,frame.step))
+            write_paraview_vtk(Ω,joinpath(OUTPUT_DIR,name);
+                cellfields=elastic_fields(frame.dh, frame.uh, frame.H_fe, G_val))
+        end
         final_vtu = joinpath(OUTPUT_DIR, vtk_filename(CASE_SENT, "final"))
-        write_paraview_vtk(Ω, final_vtu, cellfields=["d" => dh, "uh" => uh, "H" => H_fe])
+        write_paraview_vtk(Ω, final_vtu, cellfields=elastic_fields(dh, uh, H_fe, shear_mat(params)))
         emit_line("VTK " * abspath(final_vtu * ".vtu"))
     end
 
@@ -863,7 +887,7 @@ function run_compute_stage(params::SentParams, mesh_file::String, python_executa
     emit_line("DONE")
 end
 
-function run_compute_stage(params::SensParams, mesh_file::String, python_executable::String)
+function run_compute_stage(params::SensParams, mesh_file::String, python_executable::String, split::Symbol=:amor)
     validate_params(params)
     prepare_compute_output_dir(CASE_SENS)
     csv_path = init_live_csv(CASE_SENS)
@@ -871,7 +895,6 @@ function run_compute_stage(params::SensParams, mesh_file::String, python_executa
     λ_val = lambda_mat(params)
     G_val = shear_mat(params)
     C_elastic = elastic_stiffness(λ_val, G_val)
-    ε_op = symmetric_gradient
 
     isfile(mesh_file) || error("mesh_file does not exist: " * mesh_file)
 
@@ -887,34 +910,26 @@ function run_compute_stage(params::SensParams, mesh_file::String, python_executa
     order = 1
     reffe_u = ReferenceFE(lagrangian, VectorValue{2,Float64}, order)
     reffe_d = ReferenceFE(lagrangian, Float64, order)
-    reffe_dg = ReferenceFE(lagrangian, Float64, 0)
 
     V_u = TestFESpace(model, reffe_u, conformity=:H1,
                       dirichlet_tags=["bottom", "top", "left"],
                       dirichlet_masks=[(true, true), (true, true), (false, true)])
     V_d = TestFESpace(model, reffe_d, conformity=:H1)
     U_d = TrialFESpace(V_d)
-    V_dg = FESpace(model, reffe_dg, conformity=:L2)
 
     dh = interpolate_everywhere(x -> 0.0, U_d)
     H_vals = zeros(n_cells)
-    H_fe = FEFunction(V_dg, H_vals)
+    H_fe = CellField(H_vals, Ω)
     quad_cache = CellQuadrature(Ω, 2)
     cell_pts = get_cell_points(quad_cache)
-
-    Γ_top = BoundaryTriangulation(model; tags=["top"])
-    dΓ_top = Measure(Γ_top, 2)
-    n_top = get_normal_vector(Γ_top)
-    e_axis = VectorValue(1.0, 0.0)
 
     u_history = Float64[]
     F_kN_history = Float64[]
 
-    total_est_steps = ceil(Int, params.u_end / params.du_shear)
-    total_est_steps = max(total_est_steps, 1)
-
-    step = 0
-    u_current = 0.0
+    loads = monotone_loads(params.u_end, params.du_shear)
+    total_est_steps = length(loads)
+    previous_frame = peak_frame = before_peak = nothing
+    peak_force = -Inf
     next_vtk_level = 1
     crack_started = false
     F_onset = 0.0
@@ -923,93 +938,34 @@ function run_compute_stage(params::SensParams, mesh_file::String, python_executa
 
     emit_info("Solver loop entered")
 
-    while u_current < params.u_end
+    for (step,u_current) in enumerate(loads)
         if maybe_stopped()
             emit_info("Stopped by user")
             emit_line("DONE")
             return
         end
-
-        step += 1
-        u_current = min(u_current + params.du_shear, params.u_end)
-
         u_bc_bottom(x) = VectorValue(0.0, 0.0)
         u_bc_top(x) = VectorValue(u_current, 0.0)
         u_bc_left(x) = VectorValue(0.0, 0.0)
         U_u = TrialFESpace(V_u, [u_bc_bottom, u_bc_top, u_bc_left])
 
-        min_stagger = 2
-        max_stagger = 20
-        stagger_tol = 1e-4
-        d_old = dh
-        uh = nothing
-        H_prev_vals = copy(H_vals)
-        H_step_vals = copy(H_vals)
-        H_step_fe = H_fe
-        u_err = Inf
-        d_err = Inf
-        u_prev_vals = nothing
-
-        for stagger_iter in 1:max_stagger
-            if maybe_stopped()
-                emit_info("Stopped by user during stagger iteration")
-                emit_line("DONE")
-                return
-            end
-
-            g_d = x -> g_deg(dh(x), params.eta_k)
-            a_u(u, v) = ∫( g_d * (C_elastic ⊙ ε_op(u) ⊙ ε_op(v)) )dΩ
-            l_u(v) = ∫( VectorValue(0.0, 0.0) ⋅ v )dΩ
-            op_u = AffineFEOperator(a_u, l_u, U_u, V_u)
-            uh = solve(op_u)
-
-            u_curr_vals = copy(get_free_dof_values(uh))
-            if stagger_iter > 1
-                u_err = norm(u_curr_vals .- u_prev_vals) / (norm(u_curr_vals) + 1e-15)
-            end
-            u_prev_vals = u_curr_vals
-
-            ε_qp = evaluate(ε_op(uh), cell_pts)
-            psi_qp = zeros(n_cells)
-            for ic in 1:n_cells
-                psi_max = 0.0
-                for iq in 1:length(ε_qp[ic])
-                    psi_max = max(psi_max, miehe_psi_plus(ε_qp[ic][iq], λ_val, G_val))
-                end
-                psi_qp[ic] = psi_max
-            end
-            H_step_vals .= max.(H_prev_vals, psi_qp)
-            H_step_fe = FEFunction(V_dg, H_step_vals)
-
-            a_d(d, q) = ∫( (params.Gc / params.l0 + 2.0 * H_step_fe) * d * q
-                         + params.Gc * params.l0 * (∇(d) ⋅ ∇(q)) )dΩ
-            l_d(q) = ∫( (2.0 * H_step_fe) * q )dΩ
-            op_d = AffineFEOperator(a_d, l_d, U_d, V_d)
-            dh_new = solve(op_d)
-
-            d_vals_new = get_free_dof_values(dh_new)
-            d_vals_prev = get_free_dof_values(d_old)
-            d_vals_new .= max.(d_vals_new, d_vals_prev)
-            d_vals_new .= clamp.(d_vals_new, 0.0, 1.0)
-            dh_new = FEFunction(U_d, d_vals_new)
-
-            Δd_norm = norm(get_free_dof_values(dh_new) .- get_free_dof_values(dh))
-            d_norm = norm(get_free_dof_values(dh_new)) + 1e-15
-            d_err = Δd_norm / d_norm
-            dh = dh_new
-
-            if stagger_iter >= min_stagger && max(u_err, d_err) < stagger_tol
-                break
-            end
+        solution = elastic_increment(dh, H_vals, U_u, V_u, U_d, V_d, Ω, dΩ, cell_pts,
+            C_elastic, u_current, λ_val, G_val, params.Gc, params.l0, params.eta_k, split;
+            stopped=maybe_stopped)
+        if isnothing(solution)
+            emit_info("Stopped by user")
+            emit_line("DONE")
+            return
         end
-
-        H_vals .= H_step_vals
-        H_fe = H_step_fe
-
-        g_d = x -> g_deg(dh(x), params.eta_k)
-        σ_deg = g_d * (C_elastic ⊙ ε_op(uh))
-        traction_top = σ_deg ⋅ n_top
-        F_axis = sum(∫( traction_top ⋅ e_axis )dΓ_top)
+        uh, dh, H_fe, F_axis = solution
+        if SAVE_VTK
+            frame = (;step, uh, dh, H_fe)
+            if F_axis > peak_force
+                peak_force = F_axis
+                before_peak, peak_frame = previous_frame, frame
+            end
+            previous_frame = frame
+        end
         F_kN = F_axis * 1e-3
         d_max = maximum(get_free_dof_values(dh))
         time_s = time() - run_t0
@@ -1025,7 +981,7 @@ function run_compute_stage(params::SensParams, mesh_file::String, python_executa
             crack_started = true
             F_onset = max(F_axis, F_STOP_TOL)
             fname = joinpath(OUTPUT_DIR, vtk_filename(CASE_SENS, @sprintf("onset_step%04d", step)))
-            write_paraview_vtk(Ω, fname, cellfields=["d" => dh, "uh" => uh, "H" => H_fe])
+            write_paraview_vtk(Ω, fname, cellfields=elastic_fields(dh, uh, H_fe, shear_mat(params)))
             emit_line("VTK " * abspath(fname * ".vtu"))
         end
 
@@ -1033,12 +989,12 @@ function run_compute_stage(params::SensParams, mesh_file::String, python_executa
               F_axis <= VTK_FORCE_DROP_LEVELS[next_vtk_level] * F_onset
             target_ratio = VTK_FORCE_DROP_LEVELS[next_vtk_level]
             fname = joinpath(OUTPUT_DIR, vtk_filename(CASE_SENS, @sprintf("drop%02d_step%04d", round(Int, 100 * target_ratio), step)))
-            write_paraview_vtk(Ω, fname, cellfields=["d" => dh, "uh" => uh, "H" => H_fe])
+            write_paraview_vtk(Ω, fname, cellfields=elastic_fields(dh, uh, H_fe, shear_mat(params)))
             emit_line("VTK " * abspath(fname * ".vtu"))
             next_vtk_level += 1
         end
 
-        if ENABLE_PNG && (step == 1 || step % params.snapshot_every == 0 || d_max > 0.95 || u_current >= params.u_end)
+        if ENABLE_PNG && (step == 1 || step % params.snapshot_every == 0 || u_current >= params.u_end)
             png_path = joinpath(OUTPUT_DIR, snapshot_name(CASE_SENS, step))
             displacement_png_path = joinpath(OUTPUT_DIR, displacement_snapshot_name(CASE_SENS, step))
             von_mises_png_path = joinpath(OUTPUT_DIR, von_mises_snapshot_name(CASE_SENS, step))
@@ -1066,8 +1022,14 @@ function run_compute_stage(params::SensParams, mesh_file::String, python_executa
     end
 
     if SAVE_VTK && uh !== nothing
+        for (tag, frame) in (("prepeak",before_peak),("peak",peak_frame))
+            isnothing(frame) && continue
+            name = vtk_filename(case_name(params), @sprintf("%s_step%06d",tag,frame.step))
+            write_paraview_vtk(Ω,joinpath(OUTPUT_DIR,name);
+                cellfields=elastic_fields(frame.dh, frame.uh, frame.H_fe, G_val))
+        end
         final_vtu = joinpath(OUTPUT_DIR, vtk_filename(CASE_SENS, "final"))
-        write_paraview_vtk(Ω, final_vtu, cellfields=["d" => dh, "uh" => uh, "H" => H_fe])
+        write_paraview_vtk(Ω, final_vtu, cellfields=elastic_fields(dh, uh, H_fe, shear_mat(params)))
         emit_line("VTK " * abspath(final_vtu * ".vtu"))
     end
 
@@ -1095,7 +1057,7 @@ function run_compute_stage(params::SensParams, mesh_file::String, python_executa
 end
 
 function main()
-    length(ARGS) == 1 || error("Usage: julia gui/gui_solver.jl gui/params_default.json")
+    length(ARGS) == 1 || error("Usage: julia --project=. gui/gui_solver.jl RUN_CONFIG.json")
     params_path = abspath(ARGS[1])
     configure_runtime_parallelism()
     config = parse_params(params_path)
@@ -1104,7 +1066,7 @@ function main()
     if config.run_mode == "mesh"
         run_mesh_stage(config.params)
     elseif config.run_mode == "compute"
-        run_compute_stage(config.params, config.mesh_file, config.python_executable)
+        run_compute_stage(config.params, config.mesh_file, config.python_executable, config.split)
     else
         error("Unsupported run_mode: " * config.run_mode)
     end

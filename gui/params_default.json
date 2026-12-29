@@ -3,11 +3,11 @@
     "W": 1.0,
     "H": 1.0,
     "a0": 0.5,
-    "E": 210950.0,
+    "E": 210000.0,
     "nu": 0.3,
     "Gc": 2.7,
     "l0": 0.015,
-    "eta_k": 0.0,
+    "eta_k": 1e-10,
     "h_fine": 0.005,
     "h_coarse": 0.05,
     "snapshot_every": 25
@@ -15,40 +15,40 @@
   "cases": {
     "SENT": {
       "N_steps_coarse": 500,
-      "du_coarse": 8.0e-6,
-      "du_fine": 8.0e-6,
-      "u_end": 8.0e-3
+      "du_coarse": 8e-06,
+      "du_fine": 8e-06,
+      "u_end": 0.008
     },
     "SENS": {
-      "du_shear": 2.0e-5,
-      "u_end": 2.0e-2
+      "du_shear": 2e-05,
+      "u_end": 0.02
     }
   },
   "case_defaults": {
     "tpb_fatigue": {
       "E_mat": 20.8,
       "nu_mat": 0.3,
-      "Gc": 5.0e-4,
+      "Gc": 0.0005,
       "ls": 0.06,
       "U_MAX": 0.0125,
-      "N_CYCLES": 2,
-      "N_STEPS_PER_CYCLE": 2,
-      "SAVE_CYCLE_INTERVAL": 1,
-      "hfc": 3.0e-4,
-      "hf": 6.0e-3,
+      "N_CYCLES": 400,
+      "N_STEPS_PER_CYCLE": 10,
+      "SAVE_CYCLE_INTERVAL": 40,
+      "hfc": 0.0003,
+      "hf": 0.006,
       "h": 0.3
     },
     "offset_double_notch_fatigue": {
       "E_mat": 20.8,
       "nu_mat": 0.3,
-      "Gc": 5.0e-4,
+      "Gc": 0.0005,
       "ls": 0.1,
       "U_MAX": 0.05,
       "R_RATIO": 0.1,
-      "MAX_CYCLES": 2,
-      "N_STEPS_PER_CYCLE": 2,
+      "MAX_CYCLES": 400,
+      "N_STEPS_PER_CYCLE": 8,
       "h_coarse": 3.0,
-      "h_band": 0.15,
+      "h_band": 0.05,
       "BAND_MARGIN_Y": 3.0
     },
     "fang_flat_grooved_scan": {
@@ -58,17 +58,18 @@
       "lc": 0.2,
       "Gc": 9.31,
       "u_total": 0.3,
-      "N_STEPS": 2,
-      "h_coarse": 3.0
+      "N_STEPS": 1000,
+      "h_coarse": 3.0,
+      "h_fine": 0.06666666666666667
     },
     "double_notched_monotonic": {
-      "E": 179999.06210921216,
-      "nu": 0.280220925386,
+      "E": 180140.0,
+      "nu": 0.28,
       "sigma_y0": 443.0,
       "H_hard": 300.0,
       "lc": 0.03,
       "Gc": 20.9,
-      "N_STEPS": 2,
+      "N_STEPS": 400,
       "h_fine": 0.07,
       "h_coarse": 0.45
     },
@@ -83,12 +84,12 @@
       "eta_plastic": 1.0,
       "u_max": 0.001,
       "R_load": 0.0,
-      "N_CYCLES": 2,
-      "N_STEPS_PER_CYCLE": 2,
+      "N_CYCLES": 800,
+      "N_STEPS_PER_CYCLE": 20,
       "h_fine": 0.005,
       "h_coarse": 0.05,
       "ENABLE_PNG": false,
-      "SAVE_PNG_EVERY": 1
+      "SAVE_PNG_EVERY": 10
     },
     "ct_elasto_plastic_fatigue": {
       "E": 161000.0,
@@ -104,10 +105,10 @@
       "alpha_T": 5000.0,
       "F_MAX_3D": 25000.0,
       "R_LOAD": 0.1,
-      "N_CYCLES_TOTAL": 2,
-      "N_STEPS_PER_CYCLE": 2,
-      "CYCLE_JUMP": 1,
-      "h_fine": 0.2,
+      "N_CYCLES_TOTAL": 60000,
+      "N_STEPS_PER_CYCLE": 20,
+      "CYCLE_JUMP": 100,
+      "h_fine": 0.13333333333333333,
       "h_coarse": 2.0
     }
   },
@@ -115,28 +116,28 @@
     "sent_tension": {
       "preview": {
         "N_steps_coarse": 2,
-        "du_coarse": 4.0e-5,
-        "du_fine": 4.0e-5,
-        "u_end": 1.6e-4,
+        "du_coarse": 4e-05,
+        "du_fine": 4e-05,
+        "u_end": 0.00016,
         "snapshot_every": 5
       },
       "debug": {
         "N_steps_coarse": 2,
-        "du_coarse": 4.0e-5,
-        "du_fine": 4.0e-5,
-        "u_end": 1.6e-4,
+        "du_coarse": 4e-05,
+        "du_fine": 4e-05,
+        "u_end": 0.00016,
         "snapshot_every": 1
       }
     },
     "sens_shear": {
       "preview": {
-        "du_shear": 1.0e-4,
-        "u_end": 4.0e-4,
+        "du_shear": 0.0001,
+        "u_end": 0.0004,
         "snapshot_every": 5
       },
       "debug": {
-        "du_shear": 1.0e-4,
-        "u_end": 4.0e-4,
+        "du_shear": 0.0001,
+        "u_end": 0.0004,
         "snapshot_every": 1
       }
     },

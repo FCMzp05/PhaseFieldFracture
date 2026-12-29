@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+from uuid import uuid4
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -67,12 +70,17 @@ def _string_list(values: object) -> List[str]:
 
 def make_run_id(case_id: str) -> str:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return f"{case_id}_{stamp}"
+    return f"{case_id}_{stamp}_{uuid4().hex[:10]}"
 
 
 def write_manifest(path: Path, manifest: RunManifest) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(manifest.to_dict(), indent=2), encoding="utf-8")
+    temp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        temp.write_text(json.dumps(manifest.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def load_manifest(path: Path) -> RunManifest:
@@ -81,15 +89,15 @@ def load_manifest(path: Path) -> RunManifest:
 
 
 def dedupe_existing_paths(paths: Iterable[Path]) -> List[str]:
-    seen = set()
-    result: List[str] = []
-    for path in sorted({path.resolve() for path in paths if path.exists()}):
-        key = str(path)
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(key)
-    return result
+    def order(path: Path):
+        match = re.search(r"(?:^|_)(?:step|cycle|N)_?(\d+)(?:_|$)", path.stem)
+        if not match:
+            match = re.search(r"_(\d+)$", path.stem)
+        step = int(match.group(1)) if match else -1
+        return path.parent, "final" in path.stem.casefold().split("_"), step, path.name
+
+    files = {path.resolve() for path in paths if path.is_file()}
+    return [str(path) for path in sorted(files, key=order)]
 
 
 def manifest_file_payloads(manifest: RunManifest) -> List[Path]:

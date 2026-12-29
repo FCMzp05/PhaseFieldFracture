@@ -131,6 +131,7 @@ FANG_FIELDS = (
     "Gc",
     "u_total",
     "N_STEPS",
+    "h_fine",
     "h_coarse",
 )
 
@@ -358,7 +359,7 @@ MESH_FIELD_SPECS: Tuple[Tuple[str, Tuple[FieldSpec, ...]], ...] = (
     (
         "Mesh",
         (
-            FieldSpec("h_fine", "Fine Mesh Size h_fine (mm)", COMMON_FIELD_CASES | DOUBLE_NOTCHED_CASES | PLASTIC_SENT_CASES | PLASTIC_CT_CASES),
+            FieldSpec("h_fine", "Fine Mesh Size h_fine (mm)", COMMON_FIELD_CASES | FANG_CASES | DOUBLE_NOTCHED_CASES | PLASTIC_SENT_CASES | PLASTIC_CT_CASES),
             FieldSpec("h_coarse", "Coarse Mesh Size h_coarse (mm)", COMMON_FIELD_CASES | OFFSET_CASES | FANG_CASES | DOUBLE_NOTCHED_CASES | PLASTIC_SENT_CASES | PLASTIC_CT_CASES),
             FieldSpec("hfc", "Tip Mesh Size h_tip (mm)", TPB_CASES),
             FieldSpec("hf", "Refined Mesh Size h_refined (mm)", TPB_CASES),
@@ -375,8 +376,8 @@ COMPUTE_FIELD_SPECS: Tuple[Tuple[str, Tuple[FieldSpec, ...]], ...] = (
         (
             FieldSpec("E", "Young's Modulus E (MPa)", COMMON_FIELD_CASES | FANG_CASES | DOUBLE_NOTCHED_CASES | PLASTIC_SENT_CASES | PLASTIC_CT_CASES),
             FieldSpec("nu", "Poisson Ratio nu", COMMON_FIELD_CASES | FANG_CASES | DOUBLE_NOTCHED_CASES | PLASTIC_SENT_CASES | PLASTIC_CT_CASES),
-            FieldSpec("E_mat", "Young's Modulus E_mat", TPB_CASES | OFFSET_CASES),
-            FieldSpec("nu_mat", "Poisson Ratio nu_mat", TPB_CASES | OFFSET_CASES),
+            FieldSpec("E_mat", "Young's modulus (GPa)", TPB_CASES | OFFSET_CASES),
+            FieldSpec("nu_mat", "Poisson ratio ν", TPB_CASES | OFFSET_CASES),
             FieldSpec("sigma_y0", "Yield Stress sigma_y0 (MPa)", FANG_CASES | DOUBLE_NOTCHED_CASES | PLASTIC_SENT_CASES | PLASTIC_CT_CASES),
             FieldSpec("H_hard", "Hardening H_hard (MPa)", DOUBLE_NOTCHED_CASES),
             FieldSpec("n", "Hardening Exponent n", PLASTIC_SENT_CASES),
@@ -396,7 +397,7 @@ COMPUTE_FIELD_SPECS: Tuple[Tuple[str, Tuple[FieldSpec, ...]], ...] = (
             FieldSpec("ls", "Length Scale ls (mm)", TPB_CASES | OFFSET_CASES),
             FieldSpec("lc", "Length Scale lc (mm)", FANG_CASES | DOUBLE_NOTCHED_CASES),
             FieldSpec("eta_k", "Residual Stiffness eta_k", COMMON_FIELD_CASES),
-            FieldSpec("alpha_T", "Fatigue Threshold alpha_T", PLASTIC_SENT_CASES | PLASTIC_CT_CASES),
+            FieldSpec("alpha_T", "Fatigue threshold (MPa)", PLASTIC_SENT_CASES | PLASTIC_CT_CASES),
             FieldSpec("eta_plastic", "Plastic Weight eta_plastic", PLASTIC_SENT_CASES),
         ),
     ),
@@ -411,7 +412,7 @@ COMPUTE_FIELD_SPECS: Tuple[Tuple[str, Tuple[FieldSpec, ...]], ...] = (
             FieldSpec("U_MAX", "Peak Displacement U_MAX (mm)", TPB_CASES | OFFSET_CASES),
             FieldSpec("u_total", "Total Displacement u_total (mm)", FANG_CASES),
             FieldSpec("u_max", "Peak Displacement u_max (mm)", PLASTIC_SENT_CASES),
-            FieldSpec("F_MAX_3D", "Peak Load F_MAX_3D", PLASTIC_CT_CASES),
+            FieldSpec("F_MAX_3D", "Peak force per pin (N)", PLASTIC_CT_CASES),
             FieldSpec("R_RATIO", "Load Ratio R_RATIO", OFFSET_CASES),
             FieldSpec("R_load", "Load Ratio R_load", PLASTIC_SENT_CASES),
             FieldSpec("R_LOAD", "Load Ratio R_LOAD", PLASTIC_CT_CASES),

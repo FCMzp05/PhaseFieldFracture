@@ -170,6 +170,34 @@ class GuiPostprocessTests(unittest.TestCase):
         self.assertIsNotNone(sens_state["manifest"])
         self.assertTrue(sens_state["manifest_checked"])
 
+    def test_julia_workers_keep_dependency_errors_and_tracebacks(self):
+        raw = "ERROR: LoadError: ArgumentError: Package Gmsh [id] is required but does not seem to be installed:"
+        for worker in (
+            gui_main.ProtocolJuliaWorker("sens_shear", "SENS", self.temp_path / "params.json", "mesh"),
+            gui_main.BatchJuliaWorker("tpb_fatigue", self.temp_path / "tpb.jl", self.temp_path / "params.json", "compute"),
+        ):
+            result = []
+            worker.finished_state.connect(lambda *args: result.append(args))
+            with mock.patch.object(gui_main.subprocess, "Popen") as launch:
+                launch.return_value.stdout = iter(["INFO Starting", raw, "Stacktrace:", "  [1] require"])
+                launch.return_value.wait.return_value = 1
+                worker.run()
+            self.assertFalse(result[0][0])
+            self.assertIn("Gmsh", result[0][-1])
+            hint, details = worker.diagnostics.report(result[0][-1])
+            self.assertIn("Pkg.instantiate()", hint)
+            self.assertIn(str(gui_main.REPO_ROOT), hint)
+            self.assertIn(raw, details)
+            self.assertIn("  [1] require", details)
+            launch.assert_called_once()
+
+    def test_julia_protocol_error_does_not_suggest_installing_packages(self):
+        diagnostics = gui_main.JuliaDiagnostics()
+        diagnostics.record("ERROR Invalid length scale")
+        diagnostics.record("INFO Stacktrace:")
+        self.assertEqual(diagnostics.summary(1), "Invalid length scale")
+        self.assertFalse(diagnostics.report("Invalid length scale")[0])
+
     def test_julia_env_resolution_follows_active_conda_env(self):
         fake_prefix = self.temp_path / "envs" / "gui_envs"
         expected_project = fake_prefix / "share" / "julia" / "environments" / "gui_envs"
@@ -603,6 +631,7 @@ class GuiPostprocessTests(unittest.TestCase):
 
         def fake_export_protocol_panel(output_path, **kwargs):
             captured["row_specs"] = kwargs["row_specs"]
+            captured["frames"] = len(kwargs["snaps"])
             output_path.parent.mkdir(parents=True, exist_ok=True)
             output_path.write_text("panel", encoding="utf-8")
             return output_path
@@ -631,10 +660,6 @@ class GuiPostprocessTests(unittest.TestCase):
             return_value=gui_case_exporters.np.array([10.0, 20.0, 30.0]),
         ), mock.patch.object(
             gui_case_exporters,
-            "_extract_int_from_name",
-            side_effect=[1, 2, 3],
-        ), mock.patch.object(
-            gui_case_exporters,
             "_rounded_percentile_max",
             side_effect=[0.05, 40.0],
         ), mock.patch.object(
@@ -657,6 +682,7 @@ class GuiPostprocessTests(unittest.TestCase):
             meshio_mock.read.return_value = object()
             outputs = gui_case_exporters.export_sent_panels(native_dir, output_dir)
 
+        self.assertEqual(captured["frames"], 3)
         self.assertEqual([spec[0] for spec in captured["row_specs"]], ["d", "umag", "svm"])
         self.assertTrue(outputs["field_panel"].endswith("sent_field_panel.png"))
 

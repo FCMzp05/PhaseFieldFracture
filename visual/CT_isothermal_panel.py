@@ -1,3 +1,6 @@
+import argparse
+import re
+from pathlib import Path
 import numpy as np
 import matplotlib as mpl
 import matplotlib.pyplot as plt
@@ -5,6 +8,17 @@ import matplotlib.tri as mtri
 import matplotlib.colors as mcolors
 import meshio
 import csv
+from collections import defaultdict
+import matplotlib.collections as mc
+from scipy.spatial import cKDTree
+import pandas as pd
+import matplotlib.ticker as ticker
+from matplotlib.lines import Line2D
+
+
+parser = argparse.ArgumentParser(description="View the figures for one benchmark output directory.")
+parser.add_argument("results", nargs="?", type=Path, default=Path("results_PlasticFatigue_CT"))
+BASE = parser.parse_args().results
 
 mpl.rcParams.update({
     'font.family':      'Times New Roman',
@@ -16,61 +30,59 @@ mpl.rcParams.update({
     'ytick.direction':  'in',
 })
 
-BASE   = '/Users/zhangpeng/Desktop/PFM-paper/visualization/results_CT_Xie_Chaboche_isothermal/'
-Y_MID  = 24.0   # symmetry axis — upper half only
+Y_MID  = 24.0
 
 cmap_d = plt.get_cmap('turbo')
 
-# ── Load mesh from first VTU ─────────────────────────────────────────────────
-_m0 = meshio.read(BASE + 'result_da10_cycle07400.vtu')
-coords = _m0.points[:, :2]
-tris   = _m0.cells_dict['triangle']
-mask_up = np.all(coords[tris, 1] >= Y_MID, axis=1)
-tris_up = tris[mask_up]
-triang  = mtri.Triangulation(coords[:, 0], coords[:, 1], tris_up)
+with (BASE / "cycle_summary.csv").open(newline="") as stream:
+    rows = list(csv.DictReader(stream))
+cycles_csv = np.array([int(row["cycle"]) for row in rows])
+delta_a_csv = np.array([float(row["delta_a_mm"]) for row in rows])
+if not len(cycles_csv) or np.any(np.diff(cycles_csv) <= 0):
+    raise ValueError("Expected strictly increasing CT cycle counts")
 
-# ── Load CSV and build da/dN map ─────────────────────────────────────────────
-rows = list(csv.DictReader(open(BASE + 'cycle_summary.csv')))
-cycles_csv  = np.array([int(float(r['cycle']))   for r in rows])
-delta_a_csv = np.array([float(r['delta_a_mm'])   for r in rows])
 
-def get_da_info(target_cycle):
-    idx = np.argmin(np.abs(cycles_csv - target_cycle))
-    da  = delta_a_csv[idx]
-    if 0 < idx < len(cycles_csv) - 1:
-        rate = (delta_a_csv[idx+1] - delta_a_csv[idx-1]) / \
-               (cycles_csv[idx+1]  - cycles_csv[idx-1])
-    elif idx == 0:
-        rate = (delta_a_csv[1] - delta_a_csv[0]) / (cycles_csv[1] - cycles_csv[0])
-    else:
-        rate = (delta_a_csv[-1] - delta_a_csv[-2]) / (cycles_csv[-1] - cycles_csv[-2])
-    return da, rate
+def get_da_info(cycle):
+    idx = int(np.flatnonzero(cycles_csv == cycle)[0])
+    lo, hi = max(idx-1, 0), min(idx+1, len(cycles_csv)-1)
+    rate = (delta_a_csv[hi] - delta_a_csv[lo]) / (cycles_csv[hi] - cycles_csv[lo]) if hi > lo else None
+    return delta_a_csv[idx], rate
 
-# ── 4 milestone snapshots ─────────────────────────────────────────────────────
-snapshots = [
-    {'file': 'result_da10_cycle07400.vtu', 'cycle': 7400,  'label': '(c1)'},
-    {'file': 'result_da30_cycle12700.vtu', 'cycle': 12700, 'label': '(c2)'},
-    {'file': 'result_da60_cycle15800.vtu', 'cycle': 15800, 'label': '(c3)'},
-    {'file': 'result_da90_cycle16700.vtu', 'cycle': 16700, 'label': '(c4)'},
-]
 
-# ── Panel geometry ───────────────────────────────────────────────────────────
-# upper-half domain: x in [0,50], y in [24,48.5]  →  aspect 50:24.5
+by_cycle = {}
+for path in sorted(BASE.glob("result_*cycle*.vtu")):
+    match = re.search(r"cycle_?(\d+)$", path.stem)
+    if match and int(match[1]) in cycles_csv:
+        by_cycle[int(match[1])] = path
+if (BASE / "result_final.vtu").is_file():
+    by_cycle.setdefault(int(cycles_csv[-1]), BASE / "result_final.vtu")
+if not by_cycle:
+    raise FileNotFoundError("No CT snapshot matches the cycle history")
+target_cycles = [4000, 8000, 12000, 16000]
+if not all(n in by_cycle for n in target_cycles):
+    available = sorted(by_cycle)
+    target_cycles = [available[i] for i in np.linspace(0, len(available)-1, min(4, len(available)), dtype=int)]
+snapshots = [{"file": by_cycle[n], "cycle": n, "label": f"(c{i})"}
+             for i, n in enumerate(target_cycles, 1)]
+
 pw = 4.0
-ph = pw * 24.5 / 50.0   # keep equal-aspect
+ph = pw * 24.5 / 50.0
 
 fig, axes = plt.subplots(2, 2,
                          figsize=(pw * 2 + 1.5, ph * 2 + 1.2),
                          gridspec_kw={'hspace': 0.06, 'wspace': 0.04})
 fig.patch.set_facecolor('white')
 
-positions = [(0,0), (0,1), (1,0), (1,1)]  # C1 C2 / C3 C4
+positions = [(0,0), (0,1), (1,0), (1,1)]
 
 for snap, (ri, ci) in zip(snapshots, positions):
     ax = axes[ri, ci]
-    m  = meshio.read(BASE + snap['file'])
-    s_field = m.point_data['s'].ravel()
-    d_field = s_field                  # s is the damage variable (0=intact, 1=broken)
+    m = meshio.read(snap["file"])
+    coords = m.points[:, :2]
+    tris = m.cells_dict["triangle"]
+    mask_up = np.all(coords[tris, 1] >= Y_MID - 1e-10, axis=1)
+    triang = mtri.Triangulation(coords[:, 0], coords[:, 1], tris[mask_up])
+    d_field = m.point_data["d" if "d" in m.point_data else "s"].ravel()
 
     ax.tripcolor(triang, d_field,
                  vmin=0, vmax=1, cmap=cmap_d, shading='gouraud')
@@ -81,21 +93,22 @@ for snap, (ri, ci) in zip(snapshots, positions):
 
     da, rate = get_da_info(snap['cycle'])
 
-    # Ci label — white, upper-left
     ax.text(0.03, 0.92, snap['label'],
             transform=ax.transAxes,
             fontsize=16, color='white', ha='left', va='top',
             fontfamily='serif', fontweight='normal')
 
-    # crack info — white, upper area
-    info = (r'$\Delta a={:.2f}$ mm'.format(da) + '\n' +
-            r'$\mathrm{{d}}a/\mathrm{{d}}N={:.4f}$ mm/cyc'.format(rate))
+    info = rf"$N={snap['cycle']},\ \Delta a={da:.3g}$ mm"
+    if rate is not None:
+        info += "\n" + rf"$\mathrm{{d}}a/\mathrm{{d}}N={rate:.3g}$ mm/cyc"
     ax.text(0.50, 0.85, info,
             transform=ax.transAxes,
             fontsize=15, color='white', ha='center', va='top',
             fontfamily='serif', fontweight='normal', linespacing=1.4)
 
-# ── Colorbar (vertical, right side) ─────────────────────────────────────────
+for ax in axes.flat[len(snapshots):]:
+    ax.axis("off")
+
 fig.subplots_adjust(left=0.04, right=0.88, top=0.97, bottom=0.04)
 
 cb_ax = fig.add_axes([0.91, 0.08, 0.025, 0.86])
@@ -108,17 +121,6 @@ cb.ax.tick_params(labelsize=18)
 
 plt.show()
 
-# %%
-
-from pathlib import Path
-from collections import defaultdict
-
-import meshio
-import numpy as np
-import matplotlib as mpl
-import matplotlib.pyplot as plt
-import matplotlib.collections as mc
-from scipy.spatial import cKDTree
 
 mpl.rcParams.update({
     'font.family': 'Times New Roman',
@@ -128,13 +130,12 @@ mpl.rcParams.update({
     'ytick.direction': 'in',
 })
 
-msh_path = Path('results_CT_Xie_Chaboche_isothermal/CT_mesh.msh')
+msh_path = BASE / 'CT_mesh.msh'
 mesh = meshio.read(msh_path)
 
 coords = mesh.points[:, :2]
 tris   = mesh.cells_dict['triangle']
 
-# ── merge duplicate nodes ─────────────────────────────────────────────────
 tree  = cKDTree(coords)
 pairs = tree.query_pairs(r=1e-10)
 parent = list(range(len(coords)))
@@ -153,7 +154,6 @@ unique_ids, inv = np.unique(remap, return_inverse=True)
 merged_coords   = coords[unique_ids]
 merged_tris     = inv[tris].astype(int)
 
-# ── boundary loops ────────────────────────────────────────────────────────
 edge_count = {}
 for tri in merged_tris:
     for i in range(3):
@@ -183,13 +183,11 @@ def poly_area(pts):
 
 outer_idx = int(np.argmax([poly_area(lp) for lp in loops]))
 
-# ── plot: full specimen ───────────────────────────────────────────────────
 xmin, ymin = coords.min(axis=0)
 xmax, ymax = coords.max(axis=0)
 padx = 0.03*(xmax-xmin)
 pady = 0.03*(ymax-ymin)
 
-# CT specimen: W=50, H=48 → aspect ≈ 50:48
 fig, ax = plt.subplots(figsize=(6.0, 5.8))
 fig.patch.set_facecolor('white')
 ax.set_facecolor('white')
@@ -215,14 +213,6 @@ ax.axis('off')
 plt.tight_layout(pad=0.3)
 plt.show()
 
-# %%
-
-import numpy as np
-import pandas as pd
-import matplotlib as mpl
-import matplotlib.pyplot as plt
-import matplotlib.ticker as ticker
-from matplotlib.lines import Line2D
 
 mpl.rcParams.update({
     'font.family':        'Times New Roman',
@@ -244,40 +234,32 @@ mpl.rcParams.update({
     'ytick.right':        True,
 })
 
-sim_path = 'results_CT_Xie_Chaboche_isothermal/cycle_summary.csv'
-exp_path = '/Users/zhangpeng/Desktop/fatigue-paper/visualization/CT/experiment.csv'
-xie_path = '/Users/zhangpeng/Desktop/fatigue-paper/visualization/CT/Xie_CT.csv'
+def reference_data(name):
+    path = BASE / name
+    columns = ["N", "delta_a"]
+    return pd.read_csv(path, header=None, names=columns) if path.is_file() else pd.DataFrame(columns=columns)
 
-# ── load simulation ───────────────────────────────────────────────────────
-df_sim = pd.read_csv(sim_path)
-df_sim = df_sim.rename(columns={'cycle': 'N', 'delta_a_mm': 'delta_a'})[['N','delta_a']]
-df_sim = df_sim[df_sim['delta_a'] <= 14.0].copy()
 
-# ── load reference data (no header) ──────────────────────────────────────
-df_exp = pd.read_csv(exp_path, header=None, names=['N','delta_a'])
-df_exp = df_exp[df_exp['delta_a'] <= 14.0].copy()
+df_sim = pd.DataFrame({"N": cycles_csv, "delta_a": delta_a_csv})
+df_exp = reference_data("experiment.csv")
+df_xie = reference_data("Xie_CT.csv")
 
-df_xie = pd.read_csv(xie_path, header=None, names=['N','delta_a'])
-df_xie = df_xie[df_xie['delta_a'] <= 14.0].copy()
 
 def sampled_points(df, n=12):
     idx = np.linspace(0, len(df)-1, min(n, len(df)), dtype=int)
     return df.iloc[np.unique(idx)]
 
-exp_pts = df_exp.copy()          # use all points for dense scatter
+exp_pts = df_exp.copy()
 xie_pts = sampled_points(df_xie, n=30)
 
-# ── colors ────────────────────────────────────────────────────────────────
-sim_color = '#1B6CA8'   # deep steel blue  (present work)
-exp_color = '#2f2f2f'   # near-black       (experiment)
-xie_color = '#D4700A'   # amber-orange     (Xie et al.)
+sim_color = '#1B6CA8'
+exp_color = '#2f2f2f'
+xie_color = '#D4700A'
 
-# ── figure ────────────────────────────────────────────────────────────────
 fig, ax = plt.subplots(figsize=(9.5, 5.8))
 fig.patch.set_facecolor('white')
 fig.subplots_adjust(left=0.12, right=0.97, top=0.96, bottom=0.15)
 
-# curves
 ax.plot(df_sim['N'], df_sim['delta_a'],
         color=sim_color, linewidth=3.4,
         solid_capstyle='round', solid_joinstyle='round', zorder=4)
@@ -286,7 +268,6 @@ ax.plot(df_xie['N'], df_xie['delta_a'],
         linestyle='-.', dashes=(6.0, 2.0, 1.4, 2.0),
         solid_capstyle='round', solid_joinstyle='round', zorder=3)
 
-# scatter markers
 ax.plot(exp_pts['N'], exp_pts['delta_a'],
         linestyle='None', marker='s', markersize=9.0,
         markerfacecolor='white', markeredgecolor=exp_color,
@@ -296,20 +277,12 @@ ax.plot(xie_pts['N'], xie_pts['delta_a'],
         markerfacecolor='white', markeredgecolor=xie_color,
         markeredgewidth=1.3, zorder=4)
 
-# simulation milestone markers (C1–C4)
-milestones = [
-    (7400,  2.221, 'o'),
-    (12700, 6.724, 'D'),
-    (15800, 13.307,'^'),
-    (16700, 20.061,'s'),
-]
-for cycle, da, mk in milestones:
-    if da <= 14.0:
-        ax.plot(cycle, da, linestyle='None', marker=mk, markersize=8.0,
-                markerfacecolor=sim_color, markeredgecolor='white',
-                markeredgewidth=1.2, zorder=6)
+for cycle, marker in zip(target_cycles, ("o", "D", "^", "s")):
+    da, _ = get_da_info(cycle)
+    ax.plot(cycle, da, linestyle="None", marker=marker, markersize=8.0,
+            markerfacecolor=sim_color, markeredgecolor="white",
+            markeredgewidth=1.2, zorder=6)
 
-# labels
 ax.set_xlabel(r'Cycle number $N$', fontsize=22, labelpad=4)
 ax.set_ylabel(r'Crack extension $\Delta a$ (mm)', fontsize=22, labelpad=4)
 ax.grid(which='major', linestyle='--', linewidth=0.55,
@@ -318,14 +291,13 @@ ax.xaxis.set_minor_locator(ticker.AutoMinorLocator(5))
 ax.yaxis.set_minor_locator(ticker.AutoMinorLocator(5))
 ax.tick_params(axis='both', which='major', labelsize=20, pad=4)
 ax.set_xlim(left=0)
-ax.set_ylim(0, 14)
+ax.set_ylim(bottom=0)
 
 formatter = ticker.ScalarFormatter(useMathText=True)
 formatter.set_scientific(True)
 formatter.set_powerlimits((4, 4))
 ax.xaxis.set_major_formatter(formatter)
 
-# legend
 legend_handles = [
     Line2D([0],[0], color=sim_color, linewidth=3.4,
            marker='o', markersize=7, markerfacecolor=sim_color,
@@ -342,6 +314,10 @@ legend_handles = [
            markeredgewidth=1.3, label='Xie et al.'),
 ]
 
+if df_xie.empty:
+    legend_handles.pop(2)
+if df_exp.empty:
+    legend_handles.pop(1)
 ax.legend(handles=legend_handles, fontsize=22, frameon=False,
           loc='upper left', handlelength=3.2,
           labelspacing=0.38, handletextpad=0.7, borderpad=0.2)

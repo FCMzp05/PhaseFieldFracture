@@ -1,3 +1,6 @@
+# Flat-grooved specimen after Fang et al. (2019), Zhang et al. (2026), Table 6.
+# The scan changes H = (H/E) E at fixed E. Lengths in mm, stress in MPa and Gc in N/mm.
+
 using Gmsh: gmsh
 using Gridap
 using Gridap.Geometry
@@ -28,31 +31,11 @@ default(
 include(joinpath(@__DIR__, "..", "_gui_runtime_override.jl"))
 using .GuiRuntimeOverride
 
-const GUI_RUNTIME = load_runtime_override(ARGS)
+const GUI_RUNTIME = load_runtime_override(ARGS, "fang_flat_grooved_scan")
 const GUI_PARAMS = runtime_params(GUI_RUNTIME)
 const GUI_RUN_MODE = get_string(GUI_RUNTIME, "run_mode", "compute")
 
-# ============================================================================
-# Fang et al. (2019) flat grooved specimen
-#
-# Reference implementation style:
-# - same constitutive/algorithmic route as Du_fig4.jl
-# - plane strain 3D radial return
-# - linear isotropic hardening
-# - no volumetric split
-# - history field H = max(SSE + SPD)
-# - AT2 phase-field, g(d) = (1-d)^2 + k
-#
-# This script scans H/E values while keeping the elastic modulus fixed.
-# The label H = 0.1E / 0.2E / 0.5E means the isotropic hardening modulus
-# H_hard is scaled as H_ratio * E, not that E itself changes.
-# and records timing for each scan case.
-# ============================================================================
-
-# ============================================================================
-# Geometry
-# ============================================================================
-
+# Specimen geometry in mm.
 const W = 18.0
 const H_specimen = 50.0
 const r_notch = 2.5
@@ -62,10 +45,7 @@ const LEFT_NOTCH_Y = 30.0
 const RIGHT_NOTCH_X = W
 const RIGHT_NOTCH_Y = 20.0
 
-# ============================================================================
-# Material
-# ============================================================================
-
+# Plane-strain J2 plasticity. Stress and hardening moduli are in MPa.
 struct MaterialData
     E::Float64
     ν::Float64
@@ -85,14 +65,11 @@ function create_material(; H_ratio::Float64=0.1)
     return MaterialData(E, ν, G, λ, σy0, H_hard)
 end
 
+# AT2 regularisation length (mm) and toughness (N/mm).
 const lc = get_float(GUI_PARAMS, "lc", 0.2)
 const Gc = get_float(GUI_PARAMS, "Gc", 9.31)
-const η_stab = 1e-4
+const η_stab = 1e-10
 const THICKNESS = 1.0
-
-# ============================================================================
-# Loading / solver controls
-# ============================================================================
 
 const u_total = get_float(GUI_PARAMS, "u_total", 0.30)
 const N_STEPS = get_int(GUI_PARAMS, "N_STEPS", 1000)
@@ -100,14 +77,10 @@ const Δu = u_total / N_STEPS
 const STOP_REACTION_KN = 0.1
 const STOP_AFTER_STEPS = 2
 
-const max_stagger = 30
-const stagger_tol = 1e-6
+const max_stagger = 1000
+const stagger_tol = 1e-3
 
-# ============================================================================
-# Mesh / output
-# ============================================================================
-
-const h_fine = lc / 2
+const h_fine = get_float(GUI_PARAMS, "h_fine", lc / 3)
 const h_coarse = get_float(GUI_PARAMS, "h_coarse", 3.0)
 
 const BASE_OUTPUT_DIR = runtime_output_dir(GUI_RUNTIME, "results_PlasticFracture_FlatGrooved")
@@ -125,12 +98,12 @@ const HISO_SCAN_DEFAULT = (
 function load_hiso_scan_cases()
     raw_cases = get(GUI_RUNTIME, "scan_cases", nothing)
     raw_cases === nothing && return collect(HISO_SCAN_DEFAULT)
-    raw_cases isa Vector{Any} || error("scan_cases must be an array of objects")
+    raw_cases isa AbstractVector || error("scan_cases must be an array of objects")
     isempty(raw_cases) && error("scan_cases must contain at least one case")
     cases = HisoScanCase[]
     for (index, raw_case) in enumerate(raw_cases)
         raw_case isa Dict{String,Any} || error("scan_cases[$index] must be an object")
-        label = strip(get_string(raw_case, "label", ""))
+        label = String(strip(get_string(raw_case, "label", "")))
         isempty(label) && error("scan_cases[$index].label cannot be empty")
         H_ratio = get_float(raw_case, "h_ratio", NaN)
         isfinite(H_ratio) || error("scan_cases[$index].h_ratio must be finite")
@@ -141,10 +114,6 @@ end
 
 const HISO_SCAN = load_hiso_scan_cases()
 const SNAPSHOT_DAMAGE_LEVELS = [0.20, 0.60, 0.90, 0.99]
-
-# ============================================================================
-# Elasticity
-# ============================================================================
 
 function elastic_stiffness_plane_strain(mat::MaterialData)
     λ, μ = mat.λ, mat.G
@@ -160,10 +129,6 @@ end
 
 const ε = symmetric_gradient
 
-# ============================================================================
-# Plasticity state
-# ============================================================================
-
 mutable struct PlasticStateData
     εp::SymTensorValue{2,Float64,3}
     εp33::Float64
@@ -176,18 +141,16 @@ function copy_plastic_state(ps::PlasticStateData)
     return PlasticStateData(ps.εp, ps.εp33, ps.εp_eq)
 end
 
-# ============================================================================
-# Linear isotropic hardening elastoplasticity
-# ============================================================================
-
 function yield_stress(εp_eq::Float64, mat::MaterialData)
     return mat.σy0 + mat.H_hard * εp_eq
 end
 
+# Integral of the yield stress over equivalent plastic strain, as used in Eq. (27).
 function plastic_strain_energy(εp_eq::Float64, mat::MaterialData)
     return mat.σy0 * εp_eq + 0.5 * mat.H_hard * εp_eq^2
 end
 
+# The scalar J2 increment is Δp = (q_trial − κ_n)/(3G + H) in effective stress space.
 function return_mapping!(
     ε_total::SymTensorValue{2,Float64,3},
     plastic::PlasticStateData,
@@ -220,22 +183,13 @@ function return_mapping!(
 
     σy = yield_stress(plastic.εp_eq, mat)
 
-    if σ_eq <= (1.0 + 1e-6) * σy || σ_eq < 1e-10
+    if σ_eq <= σy || σ_eq < 1e-10
         SSE = (σ11_0 * εe11 + σ22_0 * εe22 + σ33_0 * εe33 + 2.0 * σ12_0 * εe12) / 2.0
         return g_s * SymTensorValue{2,Float64}(σ11_0, σ12_0, σ22_0), SSE
     end
 
-    DEQPL = 0.0
-    SYIELD = σy
-    for _ in 1:20
-        RHS = σ_eq - EG3 * DEQPL - SYIELD
-        DEQPL = DEQPL + RHS / (EG3 + mat.H_hard)
-        SYIELD = yield_stress(plastic.εp_eq + DEQPL, mat)
-        if abs(RHS) < 1e-6 * mat.σy0
-            break
-        end
-    end
-
+    DEQPL = (σ_eq - σy) / (EG3 + mat.H_hard)
+    SYIELD = yield_stress(plastic.εp_eq + DEQPL, mat)
     inv_σ = 1.0 / σ_eq
     flow11 = s11 * inv_σ
     flow22 = s22 * inv_σ
@@ -269,41 +223,10 @@ function return_mapping!(
     return g_s * SymTensorValue{2,Float64}(σ11_new, σ12_new, σ22_new), SSE
 end
 
-# ============================================================================
-# History variable
-# ============================================================================
-
-function update_history_variable(ψ_total::Real, H_old::Real)
-    return (true, max(H_old, ψ_total))
-end
-
-# ============================================================================
-# FE helpers
-# ============================================================================
-
-function project_to_fe_space(q, V_proj, dΩ)
-    a(u, v) = ∫(u * v) * dΩ
-    b(v) = ∫(v * q) * dΩ
-    op = AffineFEOperator(a, b, V_proj, V_proj)
-    return solve(op)
-end
-
-function array_to_fe_field(arr, V_dg0, V_proj, dΩ)
-    f_dg = FEFunction(V_dg0, arr)
-    a(u, v) = ∫(u * v) * dΩ
-    b(v) = ∫(v * f_dg) * dΩ
-    op = AffineFEOperator(a, b, V_proj, V_proj)
-    return solve(op)
-end
-
-# ============================================================================
-# Mesh
-# ============================================================================
-
 function create_mesh(output_dir::String)
-    println("\n创建 Fang 2019 flat-grooved 网格...")
-    println("  几何: W=$(W)mm × H=$(H_specimen)mm, r=$(r_notch)mm")
-    println("  网格: h_fine=$(h_fine)mm, h_coarse=$(h_coarse)mm")
+    println("\nGenerating the Fang (2019) flat-grooved mesh...")
+    println("  Geometry: W=$(W)mm × H=$(H_specimen)mm, r=$(r_notch)mm")
+    println("  Mesh: h_fine=$(h_fine)mm, h_coarse=$(h_coarse)mm")
 
     gmsh.initialize()
     gmsh.option.setNumber("General.Terminal", 0)
@@ -352,6 +275,7 @@ function create_mesh(output_dir::String)
     gmsh.model.geo.addCurveLoop(outer_loop, 1)
     gmsh.model.geo.addPlaneSurface([1], 1)
 
+    gmsh.model.geo.synchronize()
     gmsh.model.addPhysicalGroup(2, [1], 1)
     gmsh.model.setPhysicalName(2, 1, "Domain")
     gmsh.model.addPhysicalGroup(1, [line_bottom], 1)
@@ -359,11 +283,6 @@ function create_mesh(output_dir::String)
     gmsh.model.addPhysicalGroup(1, [line_top], 2)
     gmsh.model.setPhysicalName(1, 2, "top")
 
-    gmsh.model.geo.synchronize()
-
-    # Slanted refinement band following the expected crack path, plus refinement
-    # around the two notch arcs. This is closer to the paper's mesh than two
-    # axis-aligned refinement boxes and keeps the total cell count lower.
     gmsh.model.mesh.field.add("Distance", 1)
     gmsh.model.mesh.field.setNumbers(1, "CurvesList", [
         line_crack_path,
@@ -390,9 +309,9 @@ function create_mesh(output_dir::String)
             n_tri += length(tags)
         end
     end
-    println("  节点数: $(num_nodes)")
-    println("  三角形单元数: $(n_tri)")
-    println("  h_fine = $(h_fine) mm = lc/2")
+    println("  Nodes: $(num_nodes)")
+    println("  Triangles: $(n_tri)")
+    println("  h_fine = $(h_fine) mm")
     println("  refinement = slanted band + notch arcs")
 
     mesh_file = joinpath(output_dir, "mesh.msh")
@@ -401,9 +320,72 @@ function create_mesh(output_dir::String)
     return mesh_file
 end
 
-# ============================================================================
-# Stress update helpers
-# ============================================================================
+# Plane strain constrains total ε33, not the plastic or elastic parts.
+@inline function amor_energy(e, λ, G, e33=0.0)
+    t = e[1,1] + e[2,2] + e33
+    m = t / 3
+    dev2 = (e[1,1]-m)^2 + (e[2,2]-m)^2 + (e33-m)^2 + 2 * e[1,2]^2
+    return (λ + 2G/3) * max(t, 0.0)^2 / 2 + G * dev2
+end
+
+# Table A.2 uses effective stress. The hydrostatic part cancels in Eq. (21).
+@inline function effective_mises(e, G, e33=0.0)
+    x, y = e[1,1], e[2,2]
+    return G * sqrt(2 * ((x-y)^2 + (y-e33)^2 + (e33-x)^2 + 6*e[1,2]^2))
+end
+
+@inline function plastic_eigenstress(C, λ, state)
+    a = λ * state.εp33
+    return (C ⊙ state.εp) + SymTensorValue{2,Float64}(a, 0.0, a)
+end
+
+# For prescribed displacements proportional to one scalar load and no
+# tractions, u / load is a valid virtual displacement of unit amplitude.
+function conjugate_force(uh, stress, load, dΩ)
+    load > 0 || throw(ArgumentError("Expected a positive displacement"))
+    force = sum(∫(stress ⊙ symmetric_gradient(uh)) * dΩ) / load
+    isfinite(force) || error("Non-finite reaction")
+    return force
+end
+
+function ductile_increment(replay, dh, states, history, mat, C, V_d, U_d, Ω, dΩ, points)
+    committed_d = dh
+    trial_H = similar(history)
+    function drive!(uh, trial)
+        strains = evaluate(symmetric_gradient(uh), points)
+        for i in eachindex(trial)
+            ps = trial[i]
+            elastic = strains[i][1] - ps.εp
+            ψplus = amor_energy(elastic, mat.λ, mat.G, -ps.εp33)
+            trial_H[i] = max(history[i], ψplus + plastic_strain_energy(ps.εp_eq, mat))
+        end
+        return CellField(trial_H, Ω)
+    end
+
+    # Each staggered trial replays the same physical increment, including
+    # its substeps. Only the final plastic state is committed.
+    for iteration in 1:max_stagger
+        trial = copy_plastic_state.(states)
+        uh = replay(dh, trial)
+        H = drive!(uh, trial)
+        next = solve_phase_field(committed_d, H, V_d, U_d, dΩ)
+        values = get_free_dof_values(next)
+        err = norm(values - get_free_dof_values(dh)) / max(norm(values), eps())
+        dh = next
+        if err < stagger_tol
+            accepted = copy_plastic_state.(states)
+            uh = replay(dh, accepted)
+            H = drive!(uh, accepted)
+            eigenstress = CellField([plastic_eigenstress(C, mat.λ, ps) for ps in accepted], Ω)
+            weight = (d -> (1-d)^2 + η_stab) ∘ dh
+            stress = weight * ((C ⊙ symmetric_gradient(uh)) - eigenstress)
+            copyto!(states, accepted)
+            copyto!(history, trial_H)
+            return uh, dh, H, stress
+        end
+    end
+    error("Ductile staggered solve did not converge after $max_stagger iterations")
+end
 
 function compute_elastoplastic_stress!(
     uh, dh, plastic_states::Vector{PlasticStateData},
@@ -429,10 +411,6 @@ function compute_elastoplastic_stress!(
     return σ_vals, sse_vals
 end
 
-# ============================================================================
-# Displacement solve
-# ============================================================================
-
 function solve_displacement(
     dh, plastic_states::Vector{PlasticStateData},
     mat::MaterialData, C_tensor,
@@ -456,12 +434,12 @@ function solve_displacement(
 
         plastic_sub_start = [copy_plastic_state(ps) for ps in plastic_work]
 
-        for _ in 1:10
+        for picard in 1:1000
             u_old = copy(get_free_dof_values(uh))
 
             σp_vals = Vector{SymTensorValue{2,Float64,3}}(undef, nc)
             for i in 1:nc
-                σp_vals[i] = C_tensor ⊙ plastic_work[i].εp
+                σp_vals[i] = plastic_eigenstress(C_tensor, mat.λ, plastic_work[i])
             end
             σp_field = CellField(σp_vals, Ω)
 
@@ -480,9 +458,8 @@ function solve_displacement(
                                           cell_points=cell_points_cache)
 
             u_change = norm(get_free_dof_values(uh) - u_old) / (norm(get_free_dof_values(uh)) + 1e-10)
-            if u_change < 1e-5
-                break
-            end
+            u_change < 1e-5 && break
+            picard == 1000 && error("Plastic equilibrium failed at displacement $u_cur")
         end
     end
 
@@ -493,10 +470,6 @@ function solve_displacement(
     end
     return uh
 end
-
-# ============================================================================
-# Phase-field solve
-# ============================================================================
 
 function solve_phase_field(dh_prev, H_field, V_d, U_d, dΩ)
     a(d, φ) = ∫(
@@ -511,17 +484,11 @@ function solve_phase_field(dh_prev, H_field, V_d, U_d, dΩ)
     d_new = get_free_dof_values(dh_solved)
     d_old = get_free_dof_values(dh_prev)
     for i in eachindex(d_new)
-        if !isfinite(d_new[i])
-            d_new[i] = d_old[i]
-        end
+        isfinite(d_new[i]) || error("Non-finite damage at degree of freedom $i")
         d_new[i] = clamp(max(d_new[i], d_old[i]), 0.0, 1.0)
     end
     return FEFunction(U_d, d_new)
 end
-
-# ============================================================================
-# Plotting / output helpers
-# ============================================================================
 
 function plot_mesh_png(Ω, output_dir)
     cell_coords = get_cell_coordinates(Ω)
@@ -577,11 +544,9 @@ function save_snapshot(
     uh,
     dh,
     plastic_states,
+    mat,
     H_prev,
     Ω,
-    V_dg0,
-    V_proj,
-    dΩ,
     cell_points_cache,
     cell_coords,
     output_dir
@@ -589,8 +554,10 @@ function save_snapshot(
     d_qp = evaluate(dh, cell_points_cache)
     d_vals = [clamp(mean(d_qp[i]), 0.0, 1.0) for i in eachindex(d_qp)]
     epspeq_vals = [ps.εp_eq for ps in plastic_states]
-    H_field = project_to_fe_space(H_prev, V_proj, dΩ)
-    epspeq_field = array_to_fe_field(epspeq_vals, V_dg0, V_proj, dΩ)
+    strains = evaluate(ε(uh), cell_points_cache)
+    vm = [effective_mises(strains[i][1] - ps.εp, mat.G, -ps.εp33)
+          for (i, ps) in enumerate(plastic_states)]
+    energy = [plastic_strain_energy(p, mat) for p in epspeq_vals]
 
     plot_cell_scalar_png(
         cell_coords, d_vals,
@@ -605,8 +572,10 @@ function save_snapshot(
         cellfields=[
             "d" => dh,
             "u" => uh,
-            "epspeq" => epspeq_field,
-            "H" => H_field
+            "epspeq" => CellField(epspeq_vals, Ω),
+            "psip" => CellField(energy, Ω),
+            "sigmaeq" => CellField(vm, Ω),
+            "H" => H_prev
         ],
         nsubcells=4
     )
@@ -649,10 +618,6 @@ function plot_force_displacement_comparison(curves, output_dir)
     closeall()
 end
 
-# ============================================================================
-# Single-case simulation
-# ============================================================================
-
 function run_single_case(scan_case::HisoScanCase)
     H_ratio = scan_case.H_ratio
     mat = create_material(H_ratio=H_ratio)
@@ -667,7 +632,7 @@ function run_single_case(scan_case::HisoScanCase)
     println("  E = $(mat.E/1e3) GPa, ν = $(mat.ν), σy = $(mat.σy0) MPa")
     println("  H = $(mat.H_hard) MPa ($(H_ratio)E)")
     println("  Gc = $(Gc) N/mm, lc = $(lc) mm")
-    println("  平面应变, 无 energy split, AT2, k=$(η_stab)")
+    println("  Plane strain, Amor, AT2, k=$(η_stab)")
     println("=" ^ 80)
 
     run_t0 = time()
@@ -681,13 +646,10 @@ function run_single_case(scan_case::HisoScanCase)
 
     plot_mesh_png(Ω, case_dir)
 
-    Γ_top = BoundaryTriangulation(model, tags="top")
-    dΓ_top = Measure(Γ_top, 2)
-    n_Γ_top = get_normal_vector(Γ_top)
-
     order = 1
 
     reffe_u = ReferenceFE(lagrangian, VectorValue{2,Float64}, order)
+    # The bottom grip is fixed. The top grip permits lateral contraction.
     V_u = TestFESpace(model, reffe_u, conformity=:H1,
                       dirichlet_tags=["bottom", "top"],
                       dirichlet_masks=[(true, true), (false, true)])
@@ -696,19 +658,15 @@ function run_single_case(scan_case::HisoScanCase)
     V_d = TestFESpace(model, reffe_d, conformity=:H1)
     U_d = TrialFESpace(V_d)
 
-    reffe_dg0 = ReferenceFE(lagrangian, Float64, 0)
-    V_dg0 = FESpace(model, reffe_dg0, conformity=:L2)
-    reffe_L2 = ReferenceFE(lagrangian, Float64, order)
-    V_L2 = FESpace(model, reffe_L2, conformity=:L2)
-
     quad_cache = CellQuadrature(Ω, 2)
     cell_points_cache = get_cell_points(quad_cache)
 
     nc = num_cells(Ω)
-    println("  单元数: $(nc)")
+    println("  Elements: $(nc)")
 
     plastic_states = [PlasticStateData() for _ in 1:nc]
-    H_prev = CellState(0.0, dΩ)
+    history = zeros(nc)
+    H_prev = CellField(history, Ω)
 
     dh = interpolate_everywhere(x -> 0.0, U_d)
     u_bottom_init(x) = VectorValue(0.0, 0.0)
@@ -728,53 +686,17 @@ function run_single_case(scan_case::HisoScanCase)
     reaction_stop_trigger_step::Union{Nothing,Int} = nothing
     snapshot_done = falses(length(SNAPSHOT_DAMAGE_LEVELS))
 
-    println("\n开始单调拉伸...")
+    println("\nStarting monotonic tension...")
 
     for step in 1:N_STEPS
         u_val = step * Δu
 
-        try
-            uh = solve_displacement(
-                dh, plastic_states, mat, C_tensor,
-                u_val, V_u, dΩ, Ω, uh, u_prev;
-                cell_points_cache=cell_points_cache
-            )
-        catch e
-            if isa(e, SingularException)
-                println("\n  奇异矩阵 (step=$(step), u=$(round(u_val,digits=4))mm), 停止")
-                break
-            else
-                rethrow(e)
-            end
+        uh, dh, H_prev, stress = ductile_increment(dh, plastic_states, history, mat, C_tensor,
+                                                    V_d, U_d, Ω, dΩ, cell_points_cache) do d, trial
+            solve_displacement(d, trial, mat, C_tensor, u_val, V_u, dΩ, Ω, uh, u_prev;
+                               cell_points_cache=cell_points_cache)
         end
-
-        σ_cell, sse_cell = compute_elastoplastic_stress!(uh, dh, plastic_states, mat, Ω, false,
-                                                         cell_points=cell_points_cache)
-
-        ψ_total_arr = zeros(nc)
-        for i in 1:nc
-            ψp = plastic_strain_energy(plastic_states[i].εp_eq, mat)
-            ψ_total_arr[i] = sse_cell[i] + ψp
-        end
-        ψ_dg = FEFunction(V_dg0, ψ_total_arr)
-        update_state!(update_history_variable, H_prev, ψ_dg)
-
-        for _ in 1:max_stagger
-            d_old = copy(get_free_dof_values(dh))
-            H_field = project_to_fe_space(H_prev, V_L2, dΩ)
-            dh = solve_phase_field(dh, H_field, V_d, U_d, dΩ)
-            d_new = get_free_dof_values(dh)
-            res = norm(d_new - d_old) / (norm(d_new) + 1e-10)
-            if res < stagger_tol
-                break
-            end
-        end
-
-        σ_field = CellField(σ_cell, Ω)
-        reaction = sum(∫(n_Γ_top ⋅ σ_field) * dΓ_top)
-        F_y = reaction[2] * THICKNESS
-        F_y_kN = F_y / 1000.0
-
+        F_y_kN = THICKNESS * conjugate_force(uh, stress, u_val, dΩ) / 1000
         d_max = maximum(get_free_dof_values(dh))
         epspeq_max = maximum(ps.εp_eq for ps in plastic_states)
         elapsed_s = time() - run_t0
@@ -795,12 +717,8 @@ function run_single_case(scan_case::HisoScanCase)
         for (i, threshold) in enumerate(SNAPSHOT_DAMAGE_LEVELS)
             if !snapshot_done[i] && d_max >= threshold
                 tag = @sprintf("d%03d_step%04d", round(Int, 100 * threshold), step)
-                try
-                    save_snapshot(tag, uh, dh, plastic_states, H_prev, Ω, V_dg0, V_L2, dΩ,
-                                  cell_points_cache, cell_coords, case_dir)
-                catch e
-                    @warn "过程快照保存失败: $e" maxlog=3
-                end
+                save_snapshot(tag, uh, dh, plastic_states, mat, H_prev, Ω,
+                              cell_points_cache, cell_coords, case_dir)
                 snapshot_done[i] = true
             end
         end
@@ -810,11 +728,11 @@ function run_single_case(scan_case::HisoScanCase)
         if isnothing(reaction_stop_trigger_step)
             if peak_force_kN > STOP_REACTION_KN && F_y_kN <= STOP_REACTION_KN
                 reaction_stop_trigger_step = step
-                @printf("  反力降到 %.3f kN (step=%d)，将再计算 %d 步后停止\n",
+                @printf("  Reaction fell to %.3f kN at step %d. Stopping after %d more steps.\n",
                         STOP_REACTION_KN, step, STOP_AFTER_STEPS)
             end
         elseif step >= reaction_stop_trigger_step + STOP_AFTER_STEPS
-            @printf("  已完成阈值后 %d 步 (当前 step=%d)，停止计算\n",
+            @printf("  Completed %d steps after the threshold. Stopping at step %d.\n",
                     STOP_AFTER_STEPS, step)
             break
         end
@@ -830,7 +748,7 @@ function run_single_case(scan_case::HisoScanCase)
     end
 
     plot_force_displacement_single(disp_history, force_history, case_dir, scan_case)
-    save_snapshot("final", uh, dh, plastic_states, H_prev, Ω, V_dg0, V_L2, dΩ,
+    save_snapshot("final", uh, dh, plastic_states, mat, H_prev, Ω,
                   cell_points_cache, cell_coords, case_dir)
 
     runtime_s = time() - run_t0
@@ -847,10 +765,6 @@ function run_single_case(scan_case::HisoScanCase)
         f_hist = copy(force_history),
     )
 end
-
-# ============================================================================
-# Scan driver
-# ============================================================================
 
 function run_simulation()
     mkpath(BASE_OUTPUT_DIR)

@@ -5,7 +5,7 @@ import csv
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Tuple
+from typing import Dict, Tuple
 
 import matplotlib as mpl
 mpl.use("Agg")

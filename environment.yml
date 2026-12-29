@@ -1,42 +1,9 @@
-# Single source of truth for the runtime environment.
-#
-# Verified runtime versions:
-# - Python 3.13.12
-# - System Julia 1.12.5
-# - PyQt 5.15.11
-# - matplotlib 3.10.8
-# - numpy 2.4.3
-#
-# GUI Python dependencies are included in this environment:
-# - pyqt=5.15.11
-# - matplotlib=3.10.8
-# - meshio=5.3.5
-# - pandas
-# - scipy
-#
-# Julia runtime note:
-# - Julia is not installed from this conda environment
-# - GUI launches the system `julia` from PATH
-# - GUI prefers the repo Project.toml as JULIA_PROJECT
-# - GUI infers JULIA_DEPOT_PATH from the active conda env
-#
-# Required top-level Julia packages for GUI runtime:
-# - Gmsh v0.3.1
-# - Gridap v0.20.3
-# - GridapGmsh v0.7.4
-# - LineSearches v7.5.1
-# - Plots v1.41.6
-#
-# Recommended usage:
-#   conda env create -f environment.yml
-#   conda activate gui_envs
-#
+# Linux desktop environment. Install Julia separately and instantiate Project.toml.
 name: gui_envs
 channels:
   - conda-forge
 dependencies:
   - _openmp_mutex=4.5
-  - _x86_64-microarch-level=4
   - alsa-lib=1.2.15.3
   - arpack=3.9.1
   - brotli=1.2.0
@@ -75,7 +42,6 @@ dependencies:
   - krb5=1.21.3
   - lame=3.100
   - lcms2=2.18
-  - ld_impl_linux-64=2.45.1
   - lerc=4.1.0
   - libamd=3.3.3
   - libblas=3.11.0

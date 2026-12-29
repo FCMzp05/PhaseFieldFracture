@@ -1,17 +1,5 @@
-# ============================================================================
-# SENT试样弹塑性疲劳裂纹扩展 - 完整修订版（修正所有物理公式）
-# 
-# 论文: "An adaptive cycle jump method for elasto-plastic phase field 
-#        modeling addressing fatigue crack propagation" (2025)
-# 对标: Section 4.1.2 - SENT specimen (Fig.9a, Table 4)
-# 
-# 📋 主要修正（相比原代码）：
-# 1. ✅ 疲劳变量ᾱ改为时间积分 (Eq.5修正)
-# 2. ✅ 移除相场驱动力中重复的塑性能量
-# 3. ✅ 函数命名更清晰（tensile_elastic_strain_energy）
-# 4. ✅ 添加塑性能量计算保护
-# 5. ✅ 保留所有原有功能（PNG绘图、VTK输出、网格可视化等）
-# ============================================================================
+# Power-law J2 fatigue after Li et al. (2025), Fig. 9(a).
+# Zhang et al. (2026), Table 9. Units are mm, N and MPa.
 
 using Gmsh: gmsh
 using Gridap
@@ -42,29 +30,23 @@ default(
 include(joinpath(@__DIR__, "..", "_gui_runtime_override.jl"))
 using .GuiRuntimeOverride
 
-const GUI_RUNTIME = load_runtime_override(ARGS)
+const GUI_RUNTIME = load_runtime_override(ARGS, "sent_elasto_plastic_fatigue")
 const GUI_PARAMS = runtime_params(GUI_RUNTIME)
 const GUI_RUN_MODE = get_string(GUI_RUNTIME, "run_mode", "compute")
 
-# ============================================================================
-# 几何参数
-# ============================================================================
+# Geometry in mm.
+const W = 1.0
+const H = 1.0
+const a0 = 0.5
 
-const W = 1.0       # 试样宽度 (mm)
-const H = 1.0       # 试样高度 (mm)
-const a0 = 0.5      # 初始裂纹长度 (mm)
-
-# ============================================================================
-# 材料参数 (Table 3)
-# ============================================================================
-
+# Material parameters in MPa. The out-of-plane stress participates in J2 yielding.
 struct MaterialData
-    E::Float64      # 弹性模量 (MPa)
-    ν::Float64      # 泊松比
-    G::Float64      # 剪切模量 (MPa)
-    λ::Float64      # Lamé常数 (MPa)
-    σy0::Float64    # 初始屈服应力 (MPa)
-    n::Float64      # 应变硬化指数
+    E::Float64
+    ν::Float64
+    G::Float64
+    λ::Float64
+    σy0::Float64
+    n::Float64
 end
 
 function create_material()
@@ -79,37 +61,21 @@ end
 
 const mat = create_material()
 
-# ============================================================================
-# 相场参数 (Table 3)
-# ============================================================================
+# AT2 parameters in mm and N/mm. The fatigue threshold is in MPa.
+const l0 = get_float(GUI_PARAMS, "l0", 0.02)
+const Gc = get_float(GUI_PARAMS, "Gc", 2.7)
+const αT = get_float(GUI_PARAMS, "alpha_T", 11.25)
+const η_stab = 1e-10
 
-const l0 = get_float(GUI_PARAMS, "l0", 0.02)      # 长度尺度参数 (mm)
-const Gc = get_float(GUI_PARAMS, "Gc", 2.7)       # 临界能量释放率 (N/mm)
-const αT = get_float(GUI_PARAMS, "alpha_T", 11.25)     # 疲劳阈值 (N/mm²)
-const η_stab = 1e-6  # 数值稳定性参数
+const η_plastic = get_float(GUI_PARAMS, "eta_plastic", 1.0)
 
-# ⭐ 塑性能量权重系数 (Section 2.1)
-const η_plastic = get_float(GUI_PARAMS, "eta_plastic", 1.0)  # 论文Table 3建议η=1.0
-
-# ============================================================================
-# 载荷参数 (Section 4.1.2)
-# ============================================================================
-
-const u_max = get_float(GUI_PARAMS, "u_max", 0.001)  # 最大位移 (mm)
-const R_load = get_float(GUI_PARAMS, "R_load", 0.0)   # 载荷比
+const u_max = get_float(GUI_PARAMS, "u_max", 0.001)
+const R_load = get_float(GUI_PARAMS, "R_load", 0.0)
 const u_min = R_load * u_max
 
-# ============================================================================
-# 循环参数
-# ============================================================================
+const N_CYCLES = get_int(GUI_PARAMS, "N_CYCLES", 800)
+const N_STEPS_PER_CYCLE = get_int(GUI_PARAMS, "N_STEPS_PER_CYCLE", 20)
 
-const N_CYCLES = get_int(GUI_PARAMS, "N_CYCLES", 800)           # 总循环数
-const N_STEPS_PER_CYCLE = get_int(GUI_PARAMS, "N_STEPS_PER_CYCLE", 20)   # 每个循环的步数
-const phase_every = 1          # 相场更新频率
-const max_stagger = 20         # 最大交错迭代次数
-const stagger_tol = 1e-6       # 交错迭代收敛容差
-
-# 可视化与内存控制
 const ENABLE_PNG = get_bool(GUI_PARAMS, "ENABLE_PNG", false)
 const SAVE_PNG_EVERY = get_int(GUI_PARAMS, "SAVE_PNG_EVERY", 10)
 const PNG_DPI = 110
@@ -118,16 +84,9 @@ const FORCE_GC_EVERY = 20
 const SAVE_PROGRESS_VTK = true
 const VTK_A_LEVELS = [0.02, 0.10, 0.20, 0.30]
 
-# ⭐ 新增：时间步长定义（用于疲劳变量时间积分）
-const Δt_cycle = 1.0           # 每个循环的时间增量（归一化为1）
-const Δt_step = Δt_cycle / N_STEPS_PER_CYCLE  # 每个子步的时间增量
-
-# ============================================================================
-# 网格参数
-# ============================================================================
-
-const h_fine = get_float(GUI_PARAMS, "h_fine", 0.005)    # 裂纹区域细网格尺寸 (mm)
-const h_coarse = get_float(GUI_PARAMS, "h_coarse", 0.05)   # 远场粗网格尺寸 (mm)
+const h_fine = get_float(GUI_PARAMS, "h_fine", 0.005)
+const h_coarse = get_float(GUI_PARAMS, "h_coarse", 0.05)
+h_fine < a0 && h_fine <= h_coarse || error("Invalid SENT mesh sizes")
 const OUTPUT_DIR = runtime_output_dir(GUI_RUNTIME, "results_PlasticFatigue_SENT")
 const TIP_X_BACK = 3.0 * l0
 const TIP_X_FRONT = 1.0 * l0
@@ -138,15 +97,103 @@ const AHEAD_ALPHA_FRONT = 2.0 * l0
 const EPSP_ACTIVE_THRESH = 1e-4
 const EPSP_ZONE_THRESH = 1e-2
 
-# ============================================================================
-# 弹性刚度张量 (平面应变)
-# ============================================================================
+# Start from an equilibrated minimum. Count the peak and the return to minimum once.
+function cycle_levels(peak, ratio, steps)
+    isfinite(peak) && peak > 0 && 0 <= ratio < 1 ||
+        throw(ArgumentError("Expected a positive peak and 0 ≤ R < 1"))
+    steps >= 2 && iseven(steps) ||
+        throw(ArgumentError("The cycle needs an even number of substeps ≥ 2"))
+    up = range(peak*ratio, peak; length=steps÷2+1)
+    return vcat(up[2:end], up[end-1:-1:1])
+end
+
+@inline function fatigue_factor(α, threshold)
+    isfinite(α) && α >= 0 && isfinite(threshold) && threshold > 0 ||
+        throw(DomainError((α,threshold), "Invalid fatigue history or threshold"))
+    α <= threshold ? 1.0 : (2threshold / (α + threshold))^2
+end
+
+# Gridap writes the returned states into the leading arguments of update_state!.
+# All state fields must refer to the very same quadrature points.
+function fatigue_state(dΩ)
+    points = get_cell_points(dΩ)
+    (;points, previous=CellState(0.0,points), increment=CellState(0.0,points),
+      accumulated=CellState(0.0,points), factor=CellState(1.0,points))
+end
+
+# Eqs. (28)–(31). Preload sets the reference without adding to the cycle range.
+function observe_fatigue!(history, instant; preload=false)
+    function observe(previous,increment,current)
+        change = preload ? 0.0 : max(current-previous,0.0)
+        return true, current, increment + change
+    end
+    update_state!(observe,history.previous,history.increment,instant)
+end
+
+function commit_cycle!(history, jump, threshold)
+    jump > 0 || throw(ArgumentError("Cycle jump must be positive"))
+    function commit(accumulated,increment,factor)
+        total = accumulated + jump * increment
+        return true, total, 0.0, fatigue_factor(total,threshold)
+    end
+    update_state!(commit,history.accumulated,history.increment,history.factor)
+end
+
+# Map scalar P1 DOF ids to physical points through the cell-local numbering.
+# The four fatigue problems impose no Dirichlet data on the phase field.
+function crack_graph(Ω, V)
+    cells = get_cell_dof_ids(V)
+    coords = get_cell_coordinates(Ω)
+    n = num_free_dofs(V)
+    xy = Vector{NTuple{2,Float64}}(undef,n)
+    neighbours = [Int[] for _ in 1:n]
+    for c in eachindex(cells)
+        ids, points = cells[c], coords[c]
+        length(ids) == length(points) == 3 || error("Expected scalar P1 triangles")
+        for (node,point) in zip(ids,points)
+            xy[node] = (point[1],point[2])
+            for other in ids
+                node == other || push!(neighbours[node],other)
+            end
+        end
+    end
+    foreach(unique!,neighbours)
+    return (;xy,neighbours)
+end
+
+function notch_node(graph, x, y)
+    id = argmin(i->hypot(graph.xy[i][1]-x,graph.xy[i][2]-y),eachindex(graph.xy))
+    point = graph.xy[id]
+    hypot(point[1]-x,point[2]-y) < 1e-7 || error("No mesh node at the notch tip")
+    id
+end
+
+# Follow only thresholded nodes connected to the initial notch through P1 edges.
+function connected_front(graph,damage,root,threshold; axis=1, direction=1)
+    seen = falses(length(damage))
+    damage[root] >= threshold || return graph.xy[root],seen
+    seen[root] = true
+    queue = [root]
+    front = root
+    for i in queue
+        if direction * (graph.xy[i][axis] - graph.xy[front][axis]) > 0
+            front = i
+        end
+        for j in graph.neighbours[i]
+            if !seen[j] && damage[j] >= threshold
+                push!(queue,j)
+                seen[j] = true
+            end
+        end
+    end
+    return graph.xy[front],seen
+end
 
 function elastic_stiffness()
     C1111 = mat.E * (1 - mat.ν) / ((1 + mat.ν) * (1 - 2 * mat.ν))
     C1122 = mat.E * mat.ν / ((1 + mat.ν) * (1 - 2 * mat.ν))
     C1212 = mat.E / (2 * (1 + mat.ν))
-    
+
     return SymFourthOrderTensorValue(
         C1111, 0.0, C1122,
         0.0, C1212, 0.0,
@@ -157,14 +204,10 @@ end
 const C_tensor = elastic_stiffness()
 const ε = symmetric_gradient
 
-# ============================================================================
-# 塑性状态数据结构
-# ============================================================================
-
 mutable struct PlasticStateData
-    εp::SymTensorValue{2,Float64,3}  # in-plane 塑性应变 (11,12,22)
-    εp33::Float64                    # ⭐ 平面应变：out-of-plane 塑性应变分量 εp33
-    εp_eq::Float64                   # 等效塑性应变（J2 累积量）
+    εp::SymTensorValue{2,Float64,3}
+    εp33::Float64
+    εp_eq::Float64
 end
 
 PlasticStateData() = PlasticStateData(SymTensorValue{2,Float64}(0.0, 0.0, 0.0), 0.0, 0.0)
@@ -173,35 +216,23 @@ function copy_plastic_state(ps::PlasticStateData)
     return PlasticStateData(ps.εp, ps.εp33, ps.εp_eq)
 end
 
-# ============================================================================
-# 幂律硬化模型 (Eq.13)
-# ============================================================================
-
 function yield_stress(εp_eq::Float64)
-    # Q = σy0 * (1 + (E/σy0) * εp_eq)^n
     return mat.σy0 * (1 + (mat.E / mat.σy0) * εp_eq)^mat.n
 end
 
-# ⭐ 修正：塑性应变能解析解（积分Eq.3，添加保护）
 function plastic_strain_energy(εp_eq::Float64)
     if abs(εp_eq) < 1e-12
         return 0.0
     end
-    
-    # ⭐ 添加安全检查：防止n→-1
+
     if abs(mat.n + 1) < 1e-10
         @warn "Hardening exponent n is close to -1, using linear approximation"
         return mat.σy0 * εp_eq
     end
-    
-    # ψp = ∫ σy(α) dα = (σy0²/E) * [(1 + E/σy0 * εp_eq)^(n+1) - 1] / (n+1)
+
     term = (1 + (mat.E / mat.σy0) * εp_eq)^(mat.n + 1)
     return (mat.σy0^2 / mat.E) * (term - 1) / (mat.n + 1)
 end
-
-# ============================================================================
-# 平面应变 3D 弹性应力（含 εp33 耦合）与 Von Mises
-# ============================================================================
 
 @inline function elastic_stress_components_plane_strain(
     ε_total::SymTensorValue{2,Float64,3},
@@ -210,7 +241,7 @@ end
     εe11 = ε_total[1,1] - plastic.εp[1,1]
     εe22 = ε_total[2,2] - plastic.εp[2,2]
     εe12 = ε_total[1,2] - plastic.εp[1,2]
-    εe33 = -plastic.εp33 # 平面应变：ε33_total = 0
+    εe33 = -plastic.εp33
     trεe = εe11 + εe22 + εe33
 
     σ11 = 2.0 * mat.G * εe11 + mat.λ * trεe
@@ -231,50 +262,39 @@ end
     return σ_eq, s11, s22, s33, s12
 end
 
-# ============================================================================
-# 径向返回映射算法 (Section 2.2, Eq.9-12) — 平面应变一致3D J2
-# ============================================================================
-
 function return_mapping!(
     ε_total::SymTensorValue{2,Float64,3},
     plastic::PlasticStateData,
     s_phasefield::Float64;
     update_state::Bool = true
 )
-    # 试探应力（3D 平面应变，含 εp33 耦合）
     σ11_trial, σ22_trial, σ33_trial, σ12_trial =
         elastic_stress_components_plane_strain(ε_total, plastic)
 
-    # Von Mises 等效应力 (Eq.10)
     σ_eq_trial, s11, s22, s33, s12 = von_mises_eq_3d(σ11_trial, σ22_trial, σ33_trial, σ12_trial)
-    
-    # 当前屈服应力
+
     σy = yield_stress(plastic.εp_eq)
-    
-    # 损伤降解函数（仅用于最终应力输出，不影响屈服判断）
+
     g_s = (1 - s_phasefield)^2 + η_stab
-    
-    # ⭐ 屈服函数：不包含损伤（Eq.9, Section 2.2明确说明）
+
     f_trial = σ_eq_trial - σy
-    
-    # 弹性加载判断
+
     if f_trial <= 0.0 || σ_eq_trial < 1e-10
         return g_s * SymTensorValue{2,Float64}(σ11_trial, σ12_trial, σ22_trial)
     end
-    
-    # 塑性加载：径向返回映射
+
+    # With N = 3s/(2q), N:N = 3/2 and the plastic multiplier equals Δp.
     Δγ = 0.0
     tol = 1e-9 * mat.σy0
-    
+
     for iter in 1:50
         εp_eq_new = plastic.εp_eq + Δγ
         σy_new = yield_stress(εp_eq_new)
         σ_eq_new = σ_eq_trial - 3.0 * mat.G * Δγ
-        
+
         residual = σ_eq_new - σy_new
-        
+
         if abs(residual) < tol
-            # 关联流动 (Eq.11): Δεp = (3/2) Δγ * s / σeq   (3D，含33分量)
             inv = (σ_eq_trial > 1e-12) ? (1.0 / σ_eq_trial) : 0.0
             Δεp11 = 1.5 * Δγ * s11 * inv
             Δεp22 = 1.5 * Δγ * s22 * inv
@@ -286,8 +306,7 @@ function return_mapping!(
                 plastic.εp33 = plastic.εp33 + Δεp33
                 plastic.εp_eq = εp_eq_new
             end
-            
-            # 返回降解后的应力
+
             plastic_tmp = update_state ? plastic : PlasticStateData(
                 plastic.εp + SymTensorValue{2,Float64}(Δεp11, Δεp12, Δεp22),
                 plastic.εp33 + Δεp33,
@@ -296,49 +315,27 @@ function return_mapping!(
             σ11, σ22, σ33, σ12 = elastic_stress_components_plane_strain(ε_total, plastic_tmp)
             return g_s * SymTensorValue{2,Float64}(σ11, σ12, σ22)
         end
-        
-        # Newton-Raphson迭代
+
         term = (1 + (mat.E / mat.σy0) * εp_eq_new)
         dσy_dα = term > 1e-10 ? mat.n * mat.E * term^(mat.n - 1) : 0.0
         dR_dΔγ = -3.0 * mat.G - dσy_dα
-        
+
         if abs(dR_dΔγ) < 1e-15
             @warn "Singular Jacobian in return mapping"
             break
         end
-        
+
         Δγ = max(Δγ - residual / dR_dΔγ, 0.0)
     end
-    
-    # 迭代未收敛，返回试探应力
-    @warn "Return mapping did not converge"
-    return g_s * SymTensorValue{2,Float64}(σ11_trial, σ12_trial, σ22_trial)
+
+    error("Power-law return mapping did not converge")
 end
 
-# ============================================================================
-# 弹性能量分解 (Eq.2)
-# ============================================================================
-
-function principal_strains_2D(ε::SymTensorValue{2,Float64,3})
-    ε11, ε12, ε22 = ε[1,1], ε[1,2], ε[2,2]
-    trace_ε = ε11 + ε22
-    det_ε = ε11 * ε22 - ε12^2
-    discriminant = sqrt(max(0.0, (trace_ε/2)^2 - det_ε))
-    ε1 = trace_ε/2 + discriminant
-    ε2 = trace_ε/2 - discriminant
-    return ε1, ε2
-end
-
+# Plane strain gives εe33 = −εp33 in the three-dimensional Amor split.
 function tensile_elastic_strain_energy(
     ε_total::SymTensorValue{2,Float64,3},
     plastic::PlasticStateData
 )
-    """
-    计算拉伸弹性应变能 ψe+ (Eq.2) — 3D(平面应变) Amor 体积-偏量分解
-
-    ψe+ = K/2 ⟨tr(εe)⟩+² + G * (dev(εe):dev(εe))
-    其中 εe33 = -εp33（ε33_total=0）
-    """
     εe11 = ε_total[1,1] - plastic.εp[1,1]
     εe22 = ε_total[2,2] - plastic.εp[2,2]
     εe12 = ε_total[1,2] - plastic.εp[1,2]
@@ -358,29 +355,8 @@ function tensile_elastic_strain_energy(
     return 0.5 * K * tr_pos^2 + mat.G * dev_norm2
 end
 
-# ============================================================================
-# ⭐ 修正：历史变量更新 - 包含塑性能量 (Section 2.1)
-# P = max_τ∈[0,t] {ψe+ + η*ψp}
-# ============================================================================
-
-function update_history_variable(ψ_total::Real, H_old::Real)
-    """
-    更新历史变量 H = max{H_old, ψe+ + η*ψp}
-    """
-    return (true, max(H_old, ψ_total))
-end
-
-# ============================================================================
-# 疲劳降解函数 (Eq.4)
-# ============================================================================
-
-function fatigue_degradation(ᾱ::Real)
-    """
-    疲劳降解函数 f(ᾱ)
-    f = 1           if ᾱ ≤ αT
-    f = (2αT/(ᾱ+αT))²  if ᾱ > αT
-    """
-    return ᾱ <= αT ? 1.0 : (2 * αT / (ᾱ + αT))^2
+function fatigue_degradation(α::Real)
+    return fatigue_factor(α,αT)
 end
 
 phase_field_degradation(s::Real) = (1 - s)^2 + η_stab
@@ -556,10 +532,6 @@ function linear_fit_slope(x::Vector{Float64}, y::Vector{Float64})
     return sum((x[i] - x̄) * (y[i] - ȳ) for i in eachindex(x)) / denom
 end
 
-# ============================================================================
-# L2投影工具函数
-# ============================================================================
-
 function project_to_fe_space(q, V_proj, dΩ)
     a(u, v) = ∫(u * v) * dΩ
     b(v) = ∫(v * q) * dΩ
@@ -567,26 +539,16 @@ function project_to_fe_space(q, V_proj, dΩ)
     return solve(op)
 end
 
-function array_to_fe_field(arr, V_dg0, V_proj, dΩ)
-    f_dg = FEFunction(V_dg0, arr)
-    return project_to_fe_space(f_dg, V_proj, dΩ)
-end
-
-# ============================================================================
-# 创建带预制裂纹的SENT网格
-# ============================================================================
-
 function create_mesh()
-    println("\n创建SENT网格（含预制裂纹）...")
-    
+    println("\nGenerating the pre-cracked SENT mesh...")
+
     gmsh.initialize()
     gmsh.option.setNumber("General.Terminal", 0)
     gmsh.model.add("SENT")
-    
+
     y_crack = H / 2.0
-    CH = h_fine  # 裂纹尖端区域尺寸
-    
-    # 定义几何点
+    CH = h_fine
+
     gmsh.model.geo.addPoint(0.0, 0.0, 0.0, h_coarse, 1)
     gmsh.model.geo.addPoint(W, 0.0, 0.0, h_coarse, 2)
     gmsh.model.geo.addPoint(W, H/2, 0.0, h_coarse, 22)
@@ -594,37 +556,33 @@ function create_mesh()
     gmsh.model.geo.addPoint(0.0, H, 0.0, h_coarse, 4)
     gmsh.model.geo.addPoint(0.0, y_crack + 0.5*CH, 0.0, h_coarse, 5)
     gmsh.model.geo.addPoint(a0 - CH, y_crack + 0.5*CH, 0.0, h_fine, 6)
-    gmsh.model.geo.addPoint(a0, y_crack, 0.0, h_fine, 7)  # 裂纹尖端
+    gmsh.model.geo.addPoint(a0, y_crack, 0.0, h_fine, 7)
     gmsh.model.geo.addPoint(a0 - CH, y_crack - 0.5*CH, 0.0, h_fine, 8)
     gmsh.model.geo.addPoint(0.0, y_crack - 0.5*CH, 0.0, h_coarse, 9)
-    
-    # 定义边界线
-    gmsh.model.geo.addLine(1, 2, 1)    # 底边
-    gmsh.model.geo.addLine(2, 22, 11)  # 右边下半
-    gmsh.model.geo.addLine(22, 3, 2)   # 右边上半
-    gmsh.model.geo.addLine(3, 4, 3)    # 顶边
-    gmsh.model.geo.addLine(4, 5, 4)    # 左边上半
-    gmsh.model.geo.addLine(5, 6, 5)    # 裂纹上侧
-    gmsh.model.geo.addLine(6, 7, 6)    # 裂纹上尖端
-    gmsh.model.geo.addLine(7, 8, 7)    # 裂纹下尖端
-    gmsh.model.geo.addLine(8, 9, 8)    # 裂纹下侧
-    gmsh.model.geo.addLine(9, 1, 9)    # 左边下半
-    
-    # 定义曲线环和平面
+
+    gmsh.model.geo.addLine(1, 2, 1)
+    gmsh.model.geo.addLine(2, 22, 11)
+    gmsh.model.geo.addLine(22, 3, 2)
+    gmsh.model.geo.addLine(3, 4, 3)
+    gmsh.model.geo.addLine(4, 5, 4)
+    gmsh.model.geo.addLine(5, 6, 5)
+    gmsh.model.geo.addLine(6, 7, 6)
+    gmsh.model.geo.addLine(7, 8, 7)
+    gmsh.model.geo.addLine(8, 9, 8)
+    gmsh.model.geo.addLine(9, 1, 9)
+
     gmsh.model.geo.addCurveLoop([1, 11, 2, 3, 4, 5, 6, 7, 8, 9], 1)
     gmsh.model.geo.addPlaneSurface([1], 1)
-    
+
     gmsh.model.geo.synchronize()
-    
-    # 定义物理组
+
     gmsh.model.addPhysicalGroup(2, [1], 1)
     gmsh.model.setPhysicalName(2, 1, "Domain")
     gmsh.model.addPhysicalGroup(1, [1], 1)
     gmsh.model.setPhysicalName(1, 1, "bottom")
     gmsh.model.addPhysicalGroup(1, [3], 2)
     gmsh.model.setPhysicalName(1, 2, "top")
-    
-    # Box加密：与 SENT 同类的中间带细化，不采用 SENS 那种全Y覆盖
+
     gmsh.model.mesh.field.add("Box", 1)
     gmsh.model.mesh.field.setNumber(1, "VIn", h_fine)
     gmsh.model.mesh.field.setNumber(1, "VOut", h_coarse)
@@ -632,54 +590,46 @@ function create_mesh()
     gmsh.model.mesh.field.setNumber(1, "XMax", W)
     gmsh.model.mesh.field.setNumber(1, "YMin", y_crack - 0.15)
     gmsh.model.mesh.field.setNumber(1, "YMax", y_crack + 0.15)
-    
+
     gmsh.model.mesh.field.setAsBackgroundMesh(1)
     gmsh.model.mesh.generate(2)
-    
+
     mesh_file = joinpath(OUTPUT_DIR, "mesh.msh")
     gmsh.write(mesh_file)
-    
+
     n_nodes = length(gmsh.model.mesh.getNodes()[1])
-    println("  网格节点数: $(n_nodes)")
-    println("  裂纹区域加密: h=$(h_fine)mm, 远场: h=$(h_coarse)mm")
-    
+    println("  Mesh nodes: $(n_nodes)")
+    println("  Crack band: h=$(h_fine)mm, far field: h=$(h_coarse)mm")
+
     gmsh.finalize()
     return mesh_file
 end
-
-# ============================================================================
-# 绘制网格
-# ============================================================================
 
 function plot_mesh(model)
     try
         Ω = Triangulation(model)
         cell_coords = get_cell_coordinates(Ω)
-        
+
         p = plot(aspect_ratio=:equal, size=(700, 700), dpi=300,
                 xlabel="x (mm)", ylabel="y (mm)", legend=false, grid=false,
                 title="SENT Mesh ($(num_cells(Ω)) elements)", framestyle=:box,
                 xmirror=false, ymirror=false, guidefontsize=15, tickfontsize=8,
                 tick_direction=:in, foreground_color_axis=:black,
                 foreground_color_border=:black, foreground_color_guide=:black)
-        
+
         for i_cell in 1:num_cells(Ω)
             verts = cell_coords[i_cell]
             xs = [v[1] for v in verts]
             ys = [v[2] for v in verts]
             plot!(p, Shape(xs, ys), fillcolor=:white, linecolor=:gray55, linewidth=0.3)
         end
-        
+
         savefig(p, joinpath(OUTPUT_DIR, "mesh.png"))
-        println("  ✓ 网格图已保存: mesh.png")
+        println("  Mesh plot saved: mesh.png")
     catch e
-        @warn "网格绘图失败: $e"
+        @warn "Mesh plot failed: $e"
     end
 end
-
-# ============================================================================
-# 标量场PNG输出工具
-# ============================================================================
 
 function plot_cell_scalar_png(cell_coords, cell_values::Vector{Float64};
                               title::String, out_file::String, dpi::Int=120,
@@ -720,113 +670,80 @@ function plot_cell_scalar_png(cell_coords, cell_values::Vector{Float64};
     closeall()
 end
 
-# ============================================================================
-# 计算应力（调用塑性本构）
-# ============================================================================
-
 function compute_stress!(uh, sh, plastic_states, Ω, cell_points, update_state)
     εh = ε(uh)
     ε_at_qp = evaluate(εh, cell_points)
     s_at_qp = evaluate(sh, cell_points)
-    
+
     n_cells = num_cells(Ω)
     σ_values = Vector{SymTensorValue{2,Float64,3}}(undef, n_cells)
-    
+
     for i in 1:n_cells
         ε_cell = ε_at_qp[i][1]
         s_cell = clamp(s_at_qp[i][1], 0.0, 1.0)
-        σ_values[i] = return_mapping!(ε_cell, plastic_states[i], s_cell, 
+        σ_values[i] = return_mapping!(ε_cell, plastic_states[i], s_cell,
                                       update_state=update_state)
     end
-    
+
     return σ_values
 end
 
-# ============================================================================
-# 位移场求解（含Picard迭代处理塑性）
-# ============================================================================
-
-function solve_displacement(sh, plastic_states, u_val, V_u, U_u, dΩ, Ω, 
+function solve_displacement(sh, plastic_states, u_val, V_u, dΩ, Ω,
                            uh_prev, u_prev, cell_points)
     g_s(s) = (1 - s)^2 + η_stab
     n_cells = num_cells(Ω)
     plastic_work = [copy_plastic_state(ps) for ps in plastic_states]
-    
-    # 位移增量子步
+
     Δu = u_val - u_prev
     n_substeps = max(1, ceil(Int, abs(Δu) / (u_max / 10)))
     uh = uh_prev
-    
+
     for substep in 1:n_substeps
+        applied = u_prev + Δu * substep / n_substeps
+        U_u = TrialFESpace(V_u, [x -> VectorValue(0.0,0.0), x -> VectorValue(0.0,applied)])
         plastic_start = [copy_plastic_state(ps) for ps in plastic_work]
-        
-        # Picard迭代求解非线性平衡
-        for picard in 1:10
+
+        for picard in 1:1000
             u_old = copy(get_free_dof_values(uh))
-            
-	            # 构造塑性“本征应力”场（平面应变：额外包含 λ·εp33 项）
-	            σp_vals = Vector{SymTensorValue{2,Float64,3}}(undef, n_cells)
-	            for i in 1:n_cells
-	                σp_in = C_tensor ⊙ plastic_work[i].εp
-	                add = mat.λ * plastic_work[i].εp33
-	                σp_vals[i] = σp_in + SymTensorValue{2,Float64}(add, 0.0, add)
-	            end
-	            σp_field = CellField(σp_vals, Ω)
-            
-            # 弱形式：∫ g(s) C:(ε(u)-εp) : ε(v) dV = 0
+
+            σp_vals = Vector{SymTensorValue{2,Float64,3}}(undef, n_cells)
+            for i in 1:n_cells
+                σp_in = C_tensor ⊙ plastic_work[i].εp
+                add = mat.λ * plastic_work[i].εp33
+                σp_vals[i] = σp_in + SymTensorValue{2,Float64}(add, 0.0, add)
+            end
+            σp_field = CellField(σp_vals, Ω)
+
             a(u, v) = ∫((g_s ∘ sh) * (C_tensor ⊙ ε(u)) ⊙ ε(v)) * dΩ
             l(v) = ∫((g_s ∘ sh) * σp_field ⊙ ε(v)) * dΩ
-            
+
             op = AffineFEOperator(a, l, U_u, V_u)
             uh = solve(op)
-            
-	            # 更新塑性状态
-	            for i in 1:n_cells
-	                plastic_work[i].εp = plastic_start[i].εp
-	                plastic_work[i].εp33 = plastic_start[i].εp33
-	                plastic_work[i].εp_eq = plastic_start[i].εp_eq
-	            end
-            compute_stress!(uh, sh, plastic_work, Ω, cell_points, true)
-            
-            # 收敛性检查
-            u_change = norm(get_free_dof_values(uh) - u_old) / 
-                      (norm(get_free_dof_values(uh)) + 1e-10)
-            if u_change < 1e-4
-                break
+
+            for i in 1:n_cells
+                plastic_work[i].εp = plastic_start[i].εp
+                plastic_work[i].εp33 = plastic_start[i].εp33
+                plastic_work[i].εp_eq = plastic_start[i].εp_eq
             end
+            compute_stress!(uh, sh, plastic_work, Ω, cell_points, true)
+
+            u_change = norm(get_free_dof_values(uh) - u_old) /
+                      (norm(get_free_dof_values(uh)) + 1e-10)
+            u_change < 1e-4 && break
+            picard == 1000 && error("Plastic equilibrium failed at displacement $applied")
         end
     end
-    
-	    # 提交塑性状态
-	    for i in 1:n_cells
-	        plastic_states[i].εp = plastic_work[i].εp
-	        plastic_states[i].εp33 = plastic_work[i].εp33
-	        plastic_states[i].εp_eq = plastic_work[i].εp_eq
-	    end
-    
+
+    for i in 1:n_cells
+        plastic_states[i].εp = plastic_work[i].εp
+        plastic_states[i].εp33 = plastic_work[i].εp33
+        plastic_states[i].εp_eq = plastic_work[i].εp_eq
+    end
+
     return uh
 end
 
-# ============================================================================
-# ⭐ 修正：相场求解 - 标准AT2形式 (Eq.7-8)
-# ============================================================================
-
-function solve_phase_field(sh_prev, H_field, ᾱ_field, V_s, U_s, dΩ)
-    """
-    相场方程 (Eq.8 - 混合相场模型):
-    -g'(s)P + f(ᾱ)Gc/l0 · s - ∇·(f(ᾱ)Gc·l0·∇s) = 0
-    
-    取 g(s)=(1-s)² ⇒ -g'(s)=2(1-s)
-    展开后得到线性方程（P 视为已知历史变量）：
-      (2P + fGc/l0) s - ∇·(fGc·l0·∇s) = 2P
-
-    弱式（仿射形式）：
-      ∫[(2P+fGc/l0)s·ϕ + fGc·l0 ∇s·∇ϕ] dΩ = ∫[2P·ϕ] dΩ
-    
-    ⭐ 注意：H_field已经包含了max(ψe+ + η*ψp)，不需要重复添加塑性能量
-    """
-    f_dg = (x -> fatigue_degradation(x)) ∘ ᾱ_field
-    
+function solve_phase_field(sh_prev, H_field, f_dg, V_s, U_s, dΩ)
     P = H_field
 
     a(s, ϕ) = ∫(
@@ -835,139 +752,86 @@ function solve_phase_field(sh_prev, H_field, ᾱ_field, V_s, U_s, dΩ)
     ) * dΩ
 
     b(ϕ) = ∫(2.0 * P * ϕ) * dΩ
-    
+
     op = AffineFEOperator(a, b, U_s, V_s)
     sh_solved = solve(op)
-    
-    # 不可逆性约束: s_new ≥ s_old
+
     s_new = get_free_dof_values(sh_solved)
     s_old = get_free_dof_values(sh_prev)
-    
+
     for i in 1:length(s_new)
-        # 数值稳定性处理
-        if isnan(s_new[i]) || isinf(s_new[i])
-            s_new[i] = s_old[i]
-        end
-        # 不可逆性 + 边界约束
+        isfinite(s_new[i]) || error("Non-finite damage at degree of freedom $i")
         s_new[i] = clamp(max(s_new[i], s_old[i]), 0.0, 1.0)
     end
-    
+
     return FEFunction(U_s, s_new)
 end
 
-# ============================================================================
-# 裂纹尖端追踪
-# ============================================================================
-
-function track_crack_tip(sh, Ω, tol=0.5)
-    """
-    追踪裂纹尖端位置（定义为s>tol的最右端点）
-    """
-    coords = get_node_coordinates(Ω)
-    s_vals = get_free_dof_values(sh)
-    y_crack = H / 2.0
-    
-    x_max = a0
-    for i in 1:length(s_vals)
-        x, y = coords[i][1], coords[i][2]
-        # 只在裂纹线附近搜索
-        if x > a0 - l0 && abs(y - y_crack) < 2*l0 && s_vals[i] > tol
-            x_max = max(x_max, x)
-        end
-    end
-    
-    return x_max
-end
-
-# ============================================================================
-# 主模拟循环
-# ============================================================================
-
 function run_simulation()
     mkpath(OUTPUT_DIR)
-    
+
     println("\n" * "="^80)
-    println("SENT弹塑性疲劳裂纹扩展 - 完整修订版")
-    println("="^80)
-    println("📋 物理公式修正:")
-    println("  ✅ 疲劳变量ᾱ改为时间积分 (Eq.5)")
-    println("  ✅ 移除相场驱动力中重复的塑性能量")
-    println("  ✅ 历史变量P = max{ψe+ + η*ψp} (η=$(η_plastic))")
-    println("="^80)
-    println("材料参数 (Table 3):")
+    println("Elastoplastic SENT fatigue crack growth")
+    println("  H = max{ψe+ + βψp}, β=$(η_plastic)")
+    println("Material parameters (Table 9):")
     println("  E = $(mat.E/1e3) GPa")
     println("  ν = $(mat.ν)")
     println("  σy0 = $(mat.σy0) MPa")
     println("  n = $(mat.n)")
-    println("相场参数:")
+    println("Phase-field parameters:")
     println("  l0 = $(l0) mm")
     println("  Gc = $(Gc) N/mm")
     println("  αT = $(αT) N/mm²")
-    println("载荷条件:")
+    println("Loading:")
     println("  u_max = $(u_max) mm")
     println("  R = $(R_load)")
-    println("预期结果 (论文Fig.9a):")
-    println("  N ≈ 696 cycles")
-    println("  Δa ≈ 0.45 mm")
     println("="^80)
-    
-    # 创建网格
+
     mesh_file = create_mesh()
     model = GmshDiscreteModel(mesh_file)
     writevtk(model, joinpath(OUTPUT_DIR, "mesh"))
     plot_mesh(model)
-    
-    # 定义区域和测度
+
     Ω = Triangulation(model)
     dΩ = Measure(Ω, 2)
-    
+
     order = 1
-    
-    # 位移场有限元空间
+
     reffe_u = ReferenceFE(lagrangian, VectorValue{2,Float64}, order)
     V_u = TestFESpace(model, reffe_u, conformity=:H1,
                       dirichlet_tags=["bottom", "top"],
                       dirichlet_masks=[(true, true), (false, true)])
-    
-    u_bottom(x) = VectorValue(0.0, 0.0)
-    u_top(x, u) = VectorValue(0.0, u)
+
     U_u = TrialFESpace(V_u)
-    
-    # 相场有限元空间
+
     reffe_s = ReferenceFE(lagrangian, Float64, order)
     V_s = TestFESpace(model, reffe_s, conformity=:H1)
     U_s = TrialFESpace(V_s)
-    
-    # 单元常数空间（用于存储历史变量）
-    reffe_dg0 = ReferenceFE(lagrangian, Float64, 0)
-    V_dg0 = FESpace(model, reffe_dg0, conformity=:L2)
-    
-    # L2空间（用于投影）
+
     reffe_L2 = ReferenceFE(lagrangian, Float64, order)
     V_L2 = FESpace(model, reffe_L2, conformity=:L2)
-    
-    # 积分点缓存
+
     quad_cache = CellQuadrature(Ω, 2)
     cell_points_cache = get_cell_points(quad_cache)
-    
+
     n_cells = num_cells(Ω)
-    println("\n网格单元数: $(n_cells)")
-    
-	    # ⭐ 初始化状态变量
-	    plastic_states = [PlasticStateData() for _ in 1:n_cells]  # 塑性状态
-	    H_prev = CellState(0.0, dΩ)                               # 历史变量H
-	    ᾱ_accumulated = zeros(Float64, n_cells)                   # ⭐ 累积疲劳变量
-	    α_inst_prev = zeros(Float64, n_cells)                    # ⭐ 瞬时疲劳驱动 α 的历史（用于正增量累积）
+    println("\nElements: $(n_cells)")
+
+    plastic_states = [PlasticStateData() for _ in 1:n_cells]
+    H_prev = CellState(0.0,dΩ)
+    history = fatigue_state(dΩ)
+    graph = crack_graph(Ω,V_s)
+    root = notch_node(graph,a0,H/2)
+    N_CYCLES > 0 && SAVE_PNG_EVERY > 0 || error("Invalid cycle or snapshot count")
+    levels = cycle_levels(u_max,R_load,N_STEPS_PER_CYCLE)
     ψp_state_prev_array = zeros(Float64, n_cells)
     Δψp_last_array = zeros(Float64, n_cells)
-    
-    # 初始相场：完全无损伤
+
     sh = interpolate_everywhere(x -> 0.0, U_s)
     uh = zero(U_u)
-    
-    println("初始状态: s=0 (无预损伤), ᾱ=0")
-    
-    # 记录数据
+
+    println("Initial state: d=0, ᾱ=0")
+
     cycle_history = Int[]
     crack_history = Float64[]
     time_history = Float64[]
@@ -980,7 +844,6 @@ function run_simulation()
     run_t0 = time()
     next_vtk_idx = 1
 
-    # ── KHF 数据收集：打开 CSV，写表头 ──────────────────────────────────────
     khf_csv_path = joinpath(OUTPUT_DIR, "khf_data.csv")
     khf_io = open(khf_csv_path, "w")
     println(khf_io, "N,time_s,a,",
@@ -1003,18 +866,12 @@ function run_simulation()
             "alpha_bar_tip_ahead_mean,alpha_bar_tip_ahead_max,n_ahead_alpha_cells," *
             "n_plastic_active,r_p_estimate,max_grad_s,damage_zone_width,n_cells_s_above_01")
 
-    # 循环载荷
-    n_half = N_STEPS_PER_CYCLE ÷ 2
-    load_steps = range(u_min, u_max, length=n_half + 1)
-    unload_steps = range(u_max, u_min, length=n_half + 1)[2:end]
-    
     current_cycle = 0
-    u_prev = u_min
-    
-    println("\n开始疲劳循环（PNG每 $(SAVE_PNG_EVERY) 个循环保存一次）...")
+    u_prev = 0.0
+
+    println("\nStarting fatigue cycles...")
     cell_coords = get_cell_coordinates(Ω)
 
-    # 预计算单元中心坐标（用于裂尖区域过滤）
     cell_centers = [sum(cell_coords[i]) / length(cell_coords[i]) for i in 1:n_cells]
     ψ_elastic = zeros(n_cells)
     ψ_total = zeros(n_cells)
@@ -1022,122 +879,64 @@ function run_simulation()
     plot_max_psip = 1e-8
     plot_max_sigmaeq = 1e-8
     plot_max_alphabar = 1e-8
-    
+
     while current_cycle < N_CYCLES
         current_cycle += 1
-        
-        if current_cycle % 10 == 0 || current_cycle <= 5
-            println("\n>>> 循环 N=$(current_cycle)")
-        end
-        
-        substep = 0
-        uh_peak = FEFunction(U_u, copy(get_free_dof_values(uh)))
-        best_peak_dist = Inf
-        εp_eq_before_cycle = [ps.εp_eq for ps in plastic_states]
-        
-        # 加载-卸载循环
-        for (phase, u_range) in [("加载", load_steps), ("卸载", unload_steps)]
-            for u_val in u_range
-                substep += 1
-                
-                # 施加边界条件
-                U_u = TrialFESpace(V_u, [u_bottom, x -> u_top(x, u_val)])
-                
-                # 求解位移场
-                try
-                    uh = solve_displacement(sh, plastic_states, u_val, V_u, U_u, dΩ, Ω,
-                                          uh, u_prev, cell_points_cache)
-                catch e
-                    if isa(e, SingularException)
-                        println("⚠️ 奇异矩阵，模拟终止")
-                        @goto sim_end
-                    else
-                        rethrow(e)
-                    end
-                end
-                peak_dist = abs(u_val - u_max)
-                if peak_dist < best_peak_dist
-                    best_peak_dist = peak_dist
-                    uh_peak = FEFunction(U_u, copy(get_free_dof_values(uh)))
-                end
-                
-                # ⭐ 计算能量（弹性+塑性）
-                εh = ε(uh)
-                ε_at_qp = evaluate(εh, cell_points_cache)
-                s_at_qp = evaluate(sh, cell_points_cache)
-                
-                # 计算弹性拉伸应变能 ψe+
-                for i in 1:n_cells
-                    ψ_p = plastic_strain_energy(plastic_states[i].εp_eq)
-                    ψ_max = 0.0
-                    n_qp = length(ε_at_qp[i])
-                    for q in 1:n_qp
-                        ψe_q = tensile_elastic_strain_energy(ε_at_qp[i][q], plastic_states[i])
-                        ψ_max = max(ψ_max, ψe_q)
-                    end
-                    ψ_elastic[i] = ψ_max
-                    ψ_total[i] = ψ_max + η_plastic * ψ_p
-                end
-                
-                # ⭐ 更新历史变量 H = max{H_old, ψe+ + η*ψp}
-                ψ_total_dg = FEFunction(V_dg0, ψ_total)
-                update_state!(update_history_variable, H_prev, ψ_total_dg)
 
-                # 疲劳变量累积（回退到原始实现）
-                for i in 1:n_cells
-                    s_cell = clamp(s_at_qp[i][1], 0.0, 1.0)
-                    g_s = (1 - s_cell)^2 + η_stab
-                    α_inst = g_s * ψ_total[i]
-                    Δᾱ = max(α_inst - α_inst_prev[i], 0.0)
-                    ᾱ_accumulated[i] += Δᾱ
-                    α_inst_prev[i] = α_inst
-                end
-                
-                # 相场更新（交错迭代）
-                if phase_every > 0 && (substep % phase_every == 0)
-                    for stagger in 1:max_stagger
-                        s_old = copy(get_free_dof_values(sh))
-                        
-                        # 投影历史变量到有限元空间
-                        H_field = project_to_fe_space(H_prev, V_L2, dΩ)
-                        
-                        # ⭐ 疲劳历史变量场
-                        ᾱ_field = array_to_fe_field(ᾱ_accumulated, V_dg0, V_L2, dΩ)
-                        
-                        # ⭐ 求解相场（已修正，不重复添加塑性能量）
-                        sh = solve_phase_field(sh, H_field, ᾱ_field, V_s, U_s, dΩ)
-                        
-                        # 收敛性检查
-                        s_new = get_free_dof_values(sh)
-                        res = norm(s_new - s_old) / (norm(s_new) + 1e-10)
-                        if res < stagger_tol
-                            break
-                        end
-                    end
-                end
-                
-                u_prev = u_val
-            end
+        if current_cycle % 10 == 0 || current_cycle <= 5
+            println("\nCycle N=$(current_cycle)")
         end
-        
-        # 循环结束统计
+
+        uh_peak = uh
+        peak_states = copy_plastic_state.(plastic_states)
+        εp_eq_before_cycle = [ps.εp_eq for ps in plastic_states]
+        loaded_damage = sh
+        for j in 0:length(levels)
+            u_val = j == 0 ? last(levels) : levels[j]
+            uh = solve_displacement(loaded_damage,plastic_states,u_val,V_u,dΩ,Ω,uh,u_prev,cell_points_cache)
+            u_prev = u_val
+            if j == length(levels) ÷ 2
+                uh_peak = uh
+                peak_states = copy_plastic_state.(plastic_states)
+            end
+            strains = evaluate(ε(uh),cell_points_cache)
+            for i in 1:n_cells
+                ps = plastic_states[i]
+                ψ_elastic[i] = tensile_elastic_strain_energy(strains[i][1],ps)
+                ψ_total[i] = ψ_elastic[i] + η_plastic * plastic_strain_energy(ps.εp_eq)
+            end
+            drive = CellField(ψ_total,Ω)
+            update_state!((old,value)->(true,max(old,value)),H_prev,drive)
+            g = (d -> (1-d)^2 + η_stab) ∘ loaded_damage
+            observe_fatigue!(history,g*drive;preload=j==0)
+        end
+        commit_cycle!(history,1,αT)
+        H_field = project_to_fe_space(H_prev,V_L2,dΩ)
+        f_field = project_to_fe_space(history.factor,V_L2,dΩ)
+        # Keep the damage used for equilibrium alongside the end-of-cycle update.
+        sh = solve_phase_field(loaded_damage,H_field,f_field,V_s,U_s,dΩ)
+        α_values = evaluate(history.accumulated,history.points)
+        ᾱ_accumulated = [mean(values) for values in α_values]
+        f_values = [mean(values) for values in evaluate(history.factor,history.points)]
+
         max_εp_eq = maximum([ps.εp_eq for ps in plastic_states])
         max_s = maximum(get_free_dof_values(sh))
-        max_ᾱ = maximum(ᾱ_accumulated)
-        
-	        # 计算等效应力（与屈服判据一致的3D Von Mises，平面应变含σ33）
-	        εh_end = ε(uh)
-	        ε_at_qp_end = evaluate(εh_end, cell_points_cache)
-	        max_σ_eq = 0.0
-	        for i in 1:n_cells
-	            ε_cell = ε_at_qp_end[i][1]
-	            σ11, σ22, σ33, σ12 = elastic_stress_components_plane_strain(ε_cell, plastic_states[i])
-	            σ_eq, _, _, _, _ = von_mises_eq_3d(σ11, σ22, σ33, σ12)
-	            max_σ_eq = max(max_σ_eq, σ_eq)
-	        end
-        
-        # 追踪裂纹长度
-        a_current = track_crack_tip(sh, Ω)
+        max_ᾱ = maximum(maximum,α_values)
+
+        εh_end = ε(uh)
+        ε_at_qp_end = evaluate(εh_end, cell_points_cache)
+        max_σ_eq = 0.0
+        stress_end = zeros(n_cells)
+        for i in 1:n_cells
+            ε_cell = ε_at_qp_end[i][1]
+            σ11, σ22, σ33, σ12 = elastic_stress_components_plane_strain(ε_cell, plastic_states[i])
+            σ_eq, _, _, _, _ = von_mises_eq_3d(σ11, σ22, σ33, σ12)
+            stress_end[i] = σ_eq
+            max_σ_eq = max(max_σ_eq, σ_eq)
+        end
+
+        tip,_ = connected_front(graph,get_free_dof_values(sh),root,0.5)
+        a_current = tip[1]
         Δa = a_current - a0
         update_cycle_plastic_increment!(Δψp_last_array, ψp_state_prev_array, plastic_states)
         elapsed_s = time() - run_t0
@@ -1146,8 +945,6 @@ function run_simulation()
         push!(crack_history, Δa)
         push!(time_history, elapsed_s)
 
-        # ── KHF 特征提取并写入 CSV ──────────────────────────────────────────
-        # 裂尖附近区域：x ∈ [a_current - 3l0, a_current + l0]，y 在裂纹线 ±3l0 内
         tip_x_lo = a_current - 3*l0
         tip_x_hi = a_current + l0
         tip_y_c  = H / 2.0
@@ -1161,9 +958,8 @@ function run_simulation()
         ψp_vals_now = [plastic_strain_energy(plastic_states[i].εp_eq) for i in 1:n_cells]
         α_all  = ᾱ_accumulated
         ψp_all = ψp_vals_now
-        ψe_all = copy(ψ_elastic)   # 当前周期末的 ψe+ 快照（substep 里持续更新）
+        ψe_all = copy(ψ_elastic)
 
-        # 相场单元均值（节点场 → 单元均值）
         s_at_qp_now = evaluate(sh, cell_points_cache)
         d_all = [sum(clamp(v, 0.0, 1.0) for v in s_at_qp_now[i]) / max(length(s_at_qp_now[i]), 1)
                  for i in 1:n_cells]
@@ -1203,13 +999,13 @@ function run_simulation()
         Δa_block = Δa - prev_crack_length
         Δa_per_cycle_proxy = Δa_block
         ψe_tip_peak_mean, Δψp_tip_mean, χe_peak, n_tip = compute_tip_metrics_incremental(
-            uh_peak, plastic_states, Δψp_last_array, cell_centers, a_current, cell_points_cache, n_cells
+            uh_peak, peak_states, Δψp_last_array, cell_centers, a_current, cell_points_cache, n_cells
         )
         ψe_tip_unload_mean, _, χe_unload, _ = compute_tip_metrics_incremental(
             uh, plastic_states, Δψp_last_array, cell_centers, a_current, cell_points_cache, n_cells
         )
         _, ψp_tip_mean, χe_peak_cum, _ = compute_tip_metrics_cumulative(
-            uh_peak, plastic_states, cell_centers, a_current, cell_points_cache, n_cells
+            uh_peak, peak_states, cell_centers, a_current, cell_points_cache, n_cells
         )
         _, _, χe_unload_cum, _ = compute_tip_metrics_cumulative(
             uh, plastic_states, cell_centers, a_current, cell_points_cache, n_cells
@@ -1257,73 +1053,46 @@ function run_simulation()
             εp_eq_vals_vtk = [ps.εp_eq for ps in plastic_states]
             αbar_field_vtk = CellField(ᾱ_accumulated, Ω)
             εp_eq_field_vtk = CellField(εp_eq_vals_vtk, Ω)
-            H_field_vtk = project_to_fe_space(H_prev, V_L2, dΩ)
             writevtk(Ω, joinpath(OUTPUT_DIR, "result_a$(round(Int,1000*VTK_A_LEVELS[next_vtk_idx]))_N$(cycle_str)"),
                      cellfields=[
                          "d"=>sh,
-                         "u"=>uh,
+                         "u"=>uh, "d_at_load"=>loaded_damage,
+                         "u_peak"=>uh_peak,
+                         "epspeq_peak"=>CellField([ps.εp_eq for ps in peak_states],Ω),
+                         "sigmaeq"=>CellField(stress_end,Ω),
+                         "falpha"=>CellField(f_values,Ω),
+                         "psip"=>CellField(ψp_vals_now,Ω),
                          "epspeq"=>εp_eq_field_vtk,
                          "alpha_bar"=>αbar_field_vtk,
-                         "history"=>H_field_vtk
+                         "history"=>H_field
                      ],
                      nsubcells=4)
             next_vtk_idx += 1
         end
-        
+
         if current_cycle % 10 == 0 || current_cycle <= 5
             σy_current = yield_stress(max_εp_eq)
             @printf("  εp_eq=%.6f, σeq=%.1f, σy=%.1f, s=%.4f, ᾱ=%.2f, Δa=%.5fmm\n",
                     max_εp_eq, max_σ_eq, σy_current, max_s, max_ᾱ, Δa)
         end
-        
+
         needs_png = ENABLE_PNG && (current_cycle % SAVE_PNG_EVERY == 0)
-        needs_vtk = (current_cycle % 10 == 0)
+        finished = Δa >= 0.4 || current_cycle == N_CYCLES
+        needs_vtk = current_cycle == 1 || current_cycle % 10 == 0 || finished
 
         if needs_png || needs_vtk
             cycle_str = lpad(current_cycle, 6, '0')
 
-            # 统一构造输出标量场（单元常数）
-            s_at_cells = evaluate(sh, cell_points_cache)
-            εh_out = ε(uh)
-            ε_at_qp_out = evaluate(εh_out, cell_points_cache)
+            s_cell_vals = d_all
+            εp_eq_vals = [ps.εp_eq for ps in plastic_states]
+            ψp_vals = ψp_vals_now
+            σeq_vals = stress_end
 
-            s_cell_vals = zeros(Float64, n_cells)
-            εp_eq_vals = zeros(Float64, n_cells)
-            ψp_vals = zeros(Float64, n_cells)
-            σeq_vals = zeros(Float64, n_cells)
-
-            for i in 1:n_cells
-                # damage 单元平均
-                s_sum = 0.0
-                nqp_s = length(s_at_cells[i])
-                for q in 1:nqp_s
-                    s_sum += clamp(s_at_cells[i][q], 0.0, 1.0)
-                end
-                s_cell_vals[i] = s_sum / max(nqp_s, 1)
-
-                # 塑性历史量
-                εp_eq_vals[i] = plastic_states[i].εp_eq
-                ψp_vals[i] = plastic_strain_energy(plastic_states[i].εp_eq)
-
-                # 等效应力：单元内积分点最大值
-                σeq_max_cell = 0.0
-                nqp_e = length(ε_at_qp_out[i])
-                for q in 1:nqp_e
-                    ε_cell_qp = ε_at_qp_out[i][q]
-                    σ11, σ22, σ33, σ12 = elastic_stress_components_plane_strain(ε_cell_qp, plastic_states[i])
-                    σeq_qp, _, _, _, _ = von_mises_eq_3d(σ11, σ22, σ33, σ12)
-                    σeq_max_cell = max(σeq_max_cell, σeq_qp)
-                end
-                σeq_vals[i] = σeq_max_cell
-            end
-
-            # 使用单调扩展的统一色标上限，避免逐帧自适应造成视觉误判
             plot_max_epspeq = max(plot_max_epspeq, maximum(εp_eq_vals))
             plot_max_psip = max(plot_max_psip, maximum(ψp_vals))
             plot_max_sigmaeq = max(plot_max_sigmaeq, maximum(σeq_vals))
             plot_max_alphabar = max(plot_max_alphabar, maximum(ᾱ_accumulated))
 
-            # 低频保存PNG（不再只输出损伤）
             if needs_png
                 try
                     plot_cell_scalar_png(
@@ -1357,52 +1126,48 @@ function run_simulation()
                         dpi=PNG_DPI, cmap=:inferno, vmin=0.0, vmax=plot_max_alphabar
                     )
                 catch e
-                    @warn "PNG绘图失败: $e"
+                    @warn "PNG export failed: $e"
                 end
             end
 
-            # VTK输出（扩展多场）
             if needs_vtk
-                try
-                    εp_eq_field = CellField(εp_eq_vals, Ω)
-                    ψp_field = CellField(ψp_vals, Ω)
-                    σeq_field = CellField(σeq_vals, Ω)
-                    αbar_field = CellField(ᾱ_accumulated, Ω)
-                    s_cell_field = CellField(s_cell_vals, Ω)
+                εp_eq_field = CellField(εp_eq_vals, Ω)
+                ψp_field = CellField(ψp_vals, Ω)
+                σeq_field = CellField(σeq_vals, Ω)
+                αbar_field = CellField(ᾱ_accumulated, Ω)
+                s_cell_field = CellField(s_cell_vals, Ω)
 
-                    writevtk(Ω, joinpath(OUTPUT_DIR, "result_N$(cycle_str)"),
-                             cellfields=[
-                                 "d"=>sh,
-                                 "u"=>uh,
-                                 "s_cell"=>s_cell_field,
-                                 "epspeq"=>εp_eq_field,
-                                 "psip"=>ψp_field,
-                                 "sigmaeq"=>σeq_field,
-                                 "alpha_bar"=>αbar_field
-                             ],
-                             nsubcells=4)
-                catch e
-                    @warn "VTK输出失败: $e"
-                end
+                writevtk(Ω, joinpath(OUTPUT_DIR, "result_N$(cycle_str)"),
+                         cellfields=[
+                             "d"=>sh,
+                             "u"=>uh, "d_at_load"=>loaded_damage,
+                             "u_peak"=>uh_peak,
+                             "epspeq_peak"=>CellField([ps.εp_eq for ps in peak_states],Ω),
+                             "falpha"=>CellField(f_values,Ω),
+                             "s_cell"=>s_cell_field,
+                             "epspeq"=>εp_eq_field,
+                             "psip"=>ψp_field,
+                             "sigmaeq"=>σeq_field,
+                             "alpha_bar"=>αbar_field
+                         ],
+                         nsubcells=4)
             end
         end
 
         if current_cycle % FORCE_GC_EVERY == 0
             GC.gc(false)
         end
-        
-        # 停止条件
-        if Δa > 0.4 || a_current > 0.95
-            println("\n⚠️ 裂纹接近边界，模拟停止")
+
+        if Δa >= 0.4
+            println("\nStopping at the prescribed crack extension.")
             break
         end
     end
-    
-    @label sim_end
+
     close(khf_io)
     close(diag_io)
-    println("  KHF 数据已保存: $khf_csv_path")
-    println("  诊断数据已保存: $diag_csv_path")
+    println("  KHF data saved: $khf_csv_path")
+    println("  Diagnostics saved: $diag_csv_path")
     open(joinpath(OUTPUT_DIR, "cycle_summary.csv"), "w") do io
         println(io, "N,time_s,delta_a_mm")
         for i in eachindex(cycle_history)
@@ -1410,28 +1175,14 @@ function run_simulation()
         end
     end
 
-    # 最终结果
     println("\n" * "="^80)
-    println("模拟完成: N=$(current_cycle) cycles")
+    println("Run completed: N=$(current_cycle) cycles")
     if length(crack_history) > 0
         Δa_final = crack_history[end]
-        println("最终裂纹扩展: Δa=$(round(Δa_final, digits=4)) mm")
-        println("\n对比论文结果:")
-        println("  模拟值: N=$(current_cycle), Δa=$(round(Δa_final, digits=3))mm")
-        println("  论文值: N≈696, Δa≈0.45mm")
-        
-        err_N = abs(current_cycle - 696) / 696 * 100
-        err_a = abs(Δa_final - 0.45) / 0.45 * 100
-        @printf("  相对误差: ΔN=%.1f%%, ΔΔa=%.1f%%\n", err_N, err_a)
-        
-        if err_N < 20 && err_a < 20
-            println("  ✅ 复现成功！")
-        else
-            println("  ⚠️ 误差偏大，可能需要调整参数")
-        end
+        println("Final crack extension: Δa=$(round(Δa_final, digits=4)) mm")
     end
     println("="^80)
-    
+
     return cycle_history, crack_history, time_history
 end
 
@@ -1444,20 +1195,16 @@ function build_mesh_assets_only()
     println("Mesh stage completed.")
 end
 
-# ============================================================================
-# 绘图和数据保存
-# ============================================================================
-
 function plot_results(cycles, lengths, time_history)
     if length(cycles) == 0
-        @warn "无数据可绘图"
+        @warn "No data to plot"
         return
     end
-    
+
     p = plot(cycles, lengths,
             xlabel="Number of cycles N",
             ylabel="Crack extension Δa (mm)",
-            title="SENT Fatigue Crack Growth (Fully Corrected)",
+            title="SENT fatigue crack growth",
             label="Simulation",
             linewidth=2,
             linecolor=:blue,
@@ -1466,45 +1213,25 @@ function plot_results(cycles, lengths, time_history)
             grid=true,
             size=(800, 600),
             dpi=300)
-    
-    # 标注论文参考点
-    scatter!(p, [696], [0.45], marker=:star5, markersize=10,
-             markercolor=:red, label="Paper (Fig.9a)")
-    
+
     savefig(p, joinpath(OUTPUT_DIR, "crack_growth.png"))
     writedlm(joinpath(OUTPUT_DIR, "data.csv"), hcat(cycles, time_history, lengths), ',')
-    println("\n✓ 结果已保存:")
-    println("  - 裂纹扩展曲线: crack_growth.png")
-    println("  - 数据文件: data.csv")
+    println("\nResults saved:")
+    println("  - Crack growth curve: crack_growth.png")
+    println("  - Data file: data.csv")
 end
-
-# ============================================================================
-# 主函数
-# ============================================================================
 
 function main()
     println("\n" * "="^80)
-    println("SENT弹塑性疲劳裂纹扩展模拟")
-    println("完整修订版 - 所有物理公式已修正")
+    println("Elastoplastic SENT fatigue")
     println("="^80)
-    
-    try
-        if GUI_RUN_MODE == "mesh"
-            build_mesh_assets_only()
-            return
-        end
-        cycles, lengths, time_history = run_simulation()
-        if length(cycles) > 0
-            plot_results(cycles, lengths, time_history)
-        end
-        println("\n✅ 模拟完成！")
-    catch e
-        println("\n❌ 错误: ", e)
-        for (exc, bt) in Base.catch_stack()
-            showerror(stdout, exc, bt)
-            println()
-        end
+
+    if GUI_RUN_MODE == "mesh"
+        build_mesh_assets_only()
+        return
     end
+    cycles, lengths, time_history = run_simulation()
+    plot_results(cycles, lengths, time_history)
 end
 
 main()

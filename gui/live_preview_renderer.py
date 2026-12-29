@@ -60,9 +60,8 @@ def _field_payload(
     if field == "von_mises":
         points = np.asarray(geometry["points"], dtype=float)
         cells = np.asarray(geometry["cells"], dtype=int)
-        damage = _scalar_field(mesh, "d")
         displacement = _vector_field(mesh, "uh")
-        values = _compute_protocol_von_mises(points, cells, displacement, damage, young_modulus, poisson_ratio)
+        values = _compute_protocol_von_mises(points, cells, displacement, mesh, young_modulus, poisson_ratio)
         finite_values = values[np.isfinite(values)]
         vmax = float(np.percentile(finite_values, 98.0)) if finite_values.size else 1.0e-12
         return values, plt.get_cmap("plasma"), mpl.colors.Normalize(0.0, max(vmax, 1.0e-12)), "MPa"
@@ -139,7 +138,7 @@ def main() -> None:
     parser.add_argument("--damage-output", type=Path)
     parser.add_argument("--displacement-output", type=Path)
     parser.add_argument("--von-mises-output", type=Path)
-    parser.add_argument("--young-modulus", type=float, default=210950.0)
+    parser.add_argument("--young-modulus", type=float, default=210000.0)
     parser.add_argument("--poisson-ratio", type=float, default=0.3)
     args = parser.parse_args()
 

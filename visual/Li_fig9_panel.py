@@ -1,12 +1,23 @@
+import argparse
+import re
 from pathlib import Path
 from collections import defaultdict
-
 import meshio
 import numpy as np
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import matplotlib.collections as mc
 from scipy.spatial import cKDTree
+import csv
+import matplotlib.tri as mtri
+from matplotlib.gridspec import GridSpec
+import matplotlib.ticker as ticker
+from matplotlib.lines import Line2D
+
+
+parser = argparse.ArgumentParser(description="View the figures for one benchmark output directory.")
+parser.add_argument("results", nargs="?", type=Path, default=Path("results_PlasticFatigue_SENT"))
+BASE = parser.parse_args().results
 
 mpl.rcParams.update({
     'font.family':      'Times New Roman',
@@ -16,13 +27,11 @@ mpl.rcParams.update({
     'ytick.direction':  'in',
 })
 
-BASE = Path('results_SENT_FULLY_CORRECTED')
 
 mesh = meshio.read(BASE / 'mesh.msh')
 coords = mesh.points[:, :2]
 tris   = mesh.cells_dict['triangle']
 
-# ── merge duplicate nodes ─────────────────────────────────────────────────
 tree  = cKDTree(coords)
 pairs = tree.query_pairs(r=1e-10)
 parent = list(range(len(coords)))
@@ -41,7 +50,6 @@ unique_ids, inv = np.unique(remap, return_inverse=True)
 merged_coords   = coords[unique_ids]
 merged_tris     = inv[tris].astype(int)
 
-# ── boundary loops ────────────────────────────────────────────────────────
 edge_count = {}
 for tri in merged_tris:
     for i in range(3):
@@ -71,7 +79,6 @@ def poly_area(pts):
 
 outer_idx = int(np.argmax([poly_area(lp) for lp in loops]))
 
-# ── plot ──────────────────────────────────────────────────────────────────
 xmin, ymin = coords.min(axis=0)
 xmax, ymax = coords.max(axis=0)
 padx = 0.04*(xmax-xmin)
@@ -100,16 +107,6 @@ ax.axis('off')
 plt.tight_layout(pad=0.2)
 plt.show()
 
-# %%
-
-from pathlib import Path
-import csv
-import numpy as np
-import matplotlib as mpl
-import matplotlib.pyplot as plt
-import matplotlib.tri as mtri
-from matplotlib.gridspec import GridSpec
-import meshio
 
 mpl.rcParams.update({
     'font.family':      'Times New Roman',
@@ -121,41 +118,44 @@ mpl.rcParams.update({
     'ytick.direction':  'in',
 })
 
-BASE      = Path('results_SENT_FULLY_CORRECTED')
 BORDER_LW = 2.0
 
-# Crop to crack-tip region: x slightly behind pre-crack tip, full width to right
 CROP_X = (0.35, 1.02)
 CROP_Y = (0.33, 0.67)
 
-# 4 milestone snapshots: (filename, Δa label, N)
-SNAPSHOTS = [
-    ('result_a20_N000116.vtu',  0.02, 116),
-    ('result_a100_N000249.vtu', 0.10, 249),
-    ('result_a200_N000391.vtu', 0.20, 391),
-    ('result_a300_N000507.vtu', 0.30, 507),
-]
-N_COLS = len(SNAPSHOTS)
+with (BASE / "cycle_summary.csv").open(newline="") as stream:
+    history = {int(row["N"]): float(row["delta_a_mm"]) for row in csv.DictReader(stream)}
+sim_N, sim_da = np.array(list(history)), np.array(list(history.values()))
+by_cycle = {}
+regular = {}
+for path in sorted(BASE.glob("result_*N*.vtu")):
+    match = re.search(r"_N(\d+)$", path.stem)
+    if match and int(match[1]) in history:
+        group = regular if path.stem.startswith("result_N") else by_cycle
+        group[int(match[1])] = path
+if not by_cycle:
+    by_cycle = regular
+if not by_cycle:
+    raise FileNotFoundError("No SENT snapshot matches the cycle history")
+cycles = sorted(by_cycle)
+chosen = [cycles[i] for i in np.linspace(0, len(cycles)-1, min(len(cycles), 4), dtype=int)]
+N_COLS = len(chosen)
 N_ROWS = 4
-
 alpha_T = 11.25
+
+
 def fatigue_degradation(ab):
     return np.where(ab <= alpha_T, 1.0, (2*alpha_T / (ab + alpha_T))**2)
 
-# regular N-step files (nearest to milestone N) that contain sigmaeq
-REGULAR_FILES = [
-    'result_N000120.vtu',   # ≈ N=116
-    'result_N000250.vtu',   # ≈ N=249
-    'result_N000390.vtu',   # ≈ N=391
-    'result_N000510.vtu',   # ≈ N=507
-]
 
-# ── load snapshots ────────────────────────────────────────────────────────
-print('Loading …')
 snaps = []
-for (fname, da, N), rfname in zip(SNAPSHOTS, REGULAR_FILES):
-    mesh  = meshio.read(BASE / fname)
-    rmesh = meshio.read(BASE / rfname)
+for N in chosen:
+    mesh = meshio.read(by_cycle[N])
+    if "sigmaeq" not in mesh.point_data:
+        # Legacy milestones may omit stress. Only a matching cycle and mesh are admissible.
+        other = meshio.read(regular[N]) if N in regular else None
+        if other is not None and np.array_equal(mesh.points, other.points) and "sigmaeq" in other.point_data:
+            mesh.point_data["sigmaeq"] = other.point_data["sigmaeq"]
     pts   = mesh.points[:, :2]
     cells = next(cb.data for cb in mesh.cells
                  if cb.type in ('triangle', 'triangle6'))
@@ -167,28 +167,24 @@ for (fname, da, N), rfname in zip(SNAPSHOTS, REGULAR_FILES):
             (cy >= CROP_Y[0]) & (cy <= CROP_Y[1]))
     tri = mtri.Triangulation(pts[:, 0], pts[:, 1], triangles=cells[mask])
     ab  = mesh.point_data['alpha_bar'].ravel()
-    sq  = rmesh.point_data['sigmaeq'].ravel()
+    sq = mesh.point_data["sigmaeq"].ravel() if "sigmaeq" in mesh.point_data else None
     snaps.append({
         'tri': tri,
         'd':   mesh.point_data['d'].ravel(),
-        'fa':  fatigue_degradation(ab),
+        'fa':  mesh.point_data["falpha"].ravel() if "falpha" in mesh.point_data else fatigue_degradation(ab),
         'ep':  mesh.point_data['epspeq'].ravel(),
         'sq':  sq,
-        'da':  da,
+        'da':  history[N],
         'N':   N,
     })
-print('Done.')
+all_ep = np.concatenate([s["ep"] for s in snaps])
+EP_MAX = max(float(np.percentile(all_ep[all_ep > 1e-4], 99)) if np.any(all_ep > 1e-4) else float(all_ep.max()), 1e-8)
+has_stress = all(s["sq"] is not None for s in snaps)
+SQ_MAX = 1.0
+if has_stress:
+    all_sq = np.concatenate([s["sq"] for s in snaps])
+    SQ_MAX = max(float(np.percentile(all_sq, 99)), 1e-8)
 
-# ── color limits ──────────────────────────────────────────────────────────
-all_ep  = snaps[-1]['ep']
-nz_ep   = all_ep[all_ep > 1e-4]
-EP_MAX  = float(np.percentile(nz_ep, 99)) if len(nz_ep) > 0 else float(all_ep.max())
-
-all_sq  = snaps[-1]['sq']
-nz_sq   = all_sq[all_sq > 1e-4]
-SQ_MAX  = float(np.percentile(nz_sq, 99)) if len(nz_sq) > 0 else float(all_sq.max())
-
-# rows: field key, colormap, norm, left-label
 ROWS = [
     ('d',  'turbo',   mpl.colors.Normalize(0.0, 1.0),    '$d$'),
     ('fa', 'RdYlBu',  mpl.colors.Normalize(0.0, 1.0),    r'$f(\bar{\alpha})$'),
@@ -196,7 +192,10 @@ ROWS = [
     ('sq', 'viridis',  mpl.colors.Normalize(0.0, SQ_MAX),  r'$\sigma_{\mathrm{eq}}$'),
 ]
 
-# ── figure ────────────────────────────────────────────────────────────────
+if not has_stress:
+    ROWS.pop()
+    N_ROWS = len(ROWS)
+
 crop_w = CROP_X[1] - CROP_X[0]
 crop_h = CROP_Y[1] - CROP_Y[0]
 CELL_W = 4.2
@@ -233,7 +232,6 @@ for r, (fkey, cmap_name, norm, _) in enumerate(ROWS):
             sp.set_linewidth(BORDER_LW)
             sp.set_edgecolor('black')
 
-        # N = xxx inside panel, top
         txt_color = 'black' if r == 1 else 'white'
         ax.text(0.50, 0.91,
                 rf'$N = {snap["N"]}$',
@@ -241,7 +239,6 @@ for r, (fkey, cmap_name, norm, _) in enumerate(ROWS):
                 ha='center', va='top',
                 fontsize=27, color=txt_color, zorder=10)
 
-# ── column headers ────────────────────────────────────────────────────────
 fig.canvas.draw()
 for c, snap in enumerate(snaps):
     pos = ax_grid[0][c].get_position()
@@ -251,14 +248,12 @@ for c, snap in enumerate(snaps):
              ha='center', va='bottom',
              fontsize=36)
 
-# ── row labels (left) ─────────────────────────────────────────────────────
 for r, (_, _, _, label) in enumerate(ROWS):
     pos = ax_grid[r][0].get_position()
     fig.text(lf - 0.014, 0.5 * (pos.y0 + pos.y1),
              label,
              ha='right', va='center', fontsize=33, rotation=90)
 
-# ── colorbars (right, ticks only – no title) ──────────────────────────────
 for r, (_, cmap_name, norm, _) in enumerate(ROWS):
     pos = ax_grid[r][N_COLS-1].get_position()
     cax = fig.add_axes([pos.x1 + 0.010, pos.y0,
@@ -272,16 +267,6 @@ for r, (_, cmap_name, norm, _) in enumerate(ROWS):
 
 plt.show()
 
-# %%
-
-from pathlib import Path
-import csv
-import numpy as np
-from scipy.interpolate import PchipInterpolator
-import matplotlib as mpl
-import matplotlib.pyplot as plt
-import matplotlib.ticker as ticker
-from matplotlib.lines import Line2D
 
 mpl.rcParams.update({
     'font.family':      'Times New Roman',
@@ -293,72 +278,43 @@ mpl.rcParams.update({
     'ytick.direction':  'in',
 })
 
-BASE = Path('results_SENT_FULLY_CORRECTED')
 
-# ── load simulation ───────────────────────────────────────────────────────
-sim_N, sim_da = [], []
-with open(BASE / 'cycle_summary.csv') as f:
-    for row in csv.DictReader(f):
-        sim_N.append(int(row['N']))
-        sim_da.append(float(row['delta_a_mm']))
-sim_N  = np.array(sim_N)
-sim_da = np.array(sim_da)
+# The optional Li reference stores total crack length in mm, including the 0.5 mm notch.
+ref_N, ref_da = [], []
+reference = BASE / "SENTjia.csv"
+if reference.is_file():
+    with reference.open(encoding="utf-8-sig") as stream:
+        for row in csv.reader(stream):
+            if row:
+                ref_N.append(float(row[0]))
+                ref_da.append(float(row[1]) - 0.5)
 
-# ── load & smooth reference (clip Δa ≤ 0.40) ─────────────────────────────
-ref_N_raw, ref_da_raw = [], []
-with open(BASE / 'SENTjia.csv', encoding='utf-8-sig') as f:
-    for row in csv.reader(f):
-        if row:
-            da = float(row[1]) - 0.5
-            if da <= 0.40:
-                ref_N_raw.append(float(row[0]))
-                ref_da_raw.append(da)
-ref_N_raw  = np.array(ref_N_raw)
-ref_da_raw = np.array(ref_da_raw)
-
-# force origin + deduplicate + PCHIP fit
-N_fit  = np.concatenate([[0.0], ref_N_raw])
-da_fit = np.concatenate([[0.0], ref_da_raw])
-_, idx_u = np.unique(N_fit, return_index=True)
-pchip = PchipInterpolator(N_fit[idx_u], da_fit[idx_u])
-
-# re-sample at uniform N grid for even point density across whole range
-ref_N  = np.linspace(0, ref_N_raw[-1], 50)
-ref_da = np.clip(pchip(ref_N), 0, None)
-
-# ── snapshot milestones ───────────────────────────────────────────────────
-DA_MILESTONES = [0.02, 0.10, 0.20, 0.30]
+DA_MILESTONES = [history[n] for n in chosen]
 MS_MARKERS    = ['D',  'o',  's',  '^']
 MS_SIZES      = [10,   11,   10,   12]
 
-# ── figure ────────────────────────────────────────────────────────────────
 fig, ax = plt.subplots(figsize=(10, 6.5))
 
 ax.set_axisbelow(True)
 ax.grid(True, which='major', color='#CCCCCC', linewidth=0.9, alpha=0.7)
 ax.grid(True, which='minor', color='#E8E8E8', linewidth=0.5, alpha=0.5)
 
-# reference: smoothed values displayed as hollow circles
 ax.scatter(ref_N, ref_da,
            s=70, marker='o',
            facecolor='none', edgecolor='#E84040',
            linewidth=2.2, zorder=5)
 
-# simulation line
 ax.plot(sim_N, sim_da,
         color='#2166AC', linewidth=3.0,
         linestyle='-', zorder=4)
 
-# milestone markers on simulation curve
-for da_t, mk, ms in zip(DA_MILESTONES, MS_MARKERS, MS_SIZES):
-    idx2 = np.argmin(np.abs(sim_da - da_t))
-    ax.plot(sim_N[idx2], sim_da[idx2],
+for n, mk, ms in zip(chosen, MS_MARKERS, MS_SIZES):
+    ax.plot(n, history[n],
             marker=mk, markersize=ms,
             color='#2166AC',
             markeredgecolor='white', markeredgewidth=1.8,
             linestyle='none', zorder=7)
 
-# ── axes styling ──────────────────────────────────────────────────────────
 ax.set_xlabel(r'Number of cycles $N$',            fontsize=34, labelpad=10)
 ax.set_ylabel(r'Crack extension $\Delta a$ (mm)', fontsize=34, labelpad=10)
 
@@ -379,10 +335,9 @@ for spine in ax.spines.values():
     spine.set_linewidth(2.5)
 
 ax.set_xlim(left=0)
-ax.set_ylim(bottom=0, top=0.44)
+ax.set_ylim(bottom=0)
 ax.margins(x=0.03)
 
-# ── legend ────────────────────────────────────────────────────────────────
 main_handles = [
     Line2D([0],[0], marker='o', markersize=10,
            markerfacecolor='none', markeredgecolor='#E84040',
@@ -400,6 +355,8 @@ ms_handles = [
     for da, mk, ms in zip(DA_MILESTONES, MS_MARKERS, MS_SIZES)
 ]
 
+if not ref_N:
+    main_handles.pop(0)
 ax.legend(handles=main_handles + ms_handles,
           fontsize=24, frameon=False,
           loc='upper left',
@@ -409,13 +366,6 @@ ax.legend(handles=main_handles + ms_handles,
 plt.tight_layout(pad=0.8)
 plt.show()
 
-# %%
-
-import numpy as np
-import matplotlib as mpl
-import matplotlib.pyplot as plt
-import matplotlib.ticker as ticker
-from matplotlib.lines import Line2D
 
 mpl.rcParams.update({
     'font.family':      'Times New Roman',
@@ -427,6 +377,7 @@ mpl.rcParams.update({
     'ytick.direction':  'in',
 })
 
+# The following normalised loading schematic is independent of the simulation history.
 BLUE  = '#2166AC'
 RED   = '#E84040'
 GREEN = '#33A02C'
