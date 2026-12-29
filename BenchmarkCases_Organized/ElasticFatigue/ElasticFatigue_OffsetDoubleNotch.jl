@@ -139,15 +139,6 @@ function fatigue_state(dΩ)
       accumulated=CellState(0.0,points), factor=CellState(1.0,points))
 end
 
-# Eqs. (28)–(31). Preload sets the reference without adding to the cycle range.
-function observe_fatigue!(history, instant; preload=false)
-    function observe(previous,increment,current)
-        change = preload ? 0.0 : max(current-previous,0.0)
-        return true, current, increment + change
-    end
-    update_state!(observe,history.previous,history.increment,instant)
-end
-
 function commit_cycle!(history, jump, threshold)
     jump > 0 || throw(ArgumentError("Cycle jump must be positive"))
     function commit(accumulated,increment,factor)
@@ -232,56 +223,9 @@ end
 
 @inline sigmaeq(e) = effective_mises(e, shear_modulus)
 
-function elastic_fatigue_displacement(s, trial, test, dΩ)
-    a(u,v) = ∫((phase_degradation ∘ s) *
-        ((C_mat ⊙ symmetric_gradient(u)) ⊙ symmetric_gradient(v))) * dΩ
-    b(v) = ∫(VectorValue(0.0,0.0) ⋅ v) * dΩ
-    solve(AffineFEOperator(a,b,trial,test))
-end
-
-@inline elastic_fatigue_energy(e) = amor_energy(e,lame_first,shear_modulus)
-
-function observe_elastic!(H, history, s, u; preload=false)
-    energy = elastic_fatigue_energy ∘ symmetric_gradient(u)
-    update_state!((old,value)->(true,max(old,value)),H,energy)
-    observe_fatigue!(history,(phase_degradation ∘ s)*energy;preload)
-end
-
-# Constrained Newton solve of Eq. (16) with the rational Mandal g.
-# The local and gradient terms both carry f. Intact material at low
-# energy stays on the upper bound, without an artificial history floor.
-function solve_at1(previous, H, f, V, U, dΩ)
-    upper = get_free_dof_values(previous)
-    x = copy(upper)
-    for iteration in 1:80
-        current = FEFunction(U,x)
-        gp = mandal_derivative ∘ current
-        gpp = mandal_curvature ∘ current
-        a(s,q) = ∫((3Gc*ls/4)*f*(∇(s) ⋅ ∇(q)) + gpp*H*s*q) * dΩ
-        b(q) = ∫(((3Gc/(8ls))*f + (gpp*current-gp)*H)*q) * dΩ
-        op = AffineFEOperator(a,b,U,V)
-        A, rhs = get_matrix(op), get_vector(op)
-        residual = A*x - rhs
-        scale = diag(A)
-        all(isfinite,residual) && all(>(0),scale) ||
-            error("Invalid AT1 tangent or residual. Check material parameters.")
-        projected = clamp.(x .- residual ./ scale,0.0,upper)
-        maximum(abs,projected-x) < 1e-9 && return current
-        free = findall(i->(x[i]>0 || residual[i]<0) &&
-                          (x[i]<upper[i] || residual[i]>0),eachindex(x))
-        step = A[free,free] \ residual[free]
-        x[free] .= clamp.(x[free] .- step,0.0,upper[free])
-    end
-    error("AT1 phase solve did not converge")
-end
-
-function project_field(q, model, dΩ, order)
-    reffe = ReferenceFE(lagrangian, Float64, order)
-    V = FESpace(model, reffe, conformity=:L2)
-    a(u,v) = ∫(u*v) * dΩ
-    b(v) = ∫(v*q) * dΩ
-    solve(AffineFEOperator(a,b,V,V))
-end
+include(joinpath(@__DIR__, "..", "_l2_projection.jl"))
+include(joinpath(@__DIR__, "..", "_step_vtu.jl"))
+include(joinpath(@__DIR__, "..", "_elastic_fatigue.jl"))
 
 function create_mesh(case_dir::String, y_left::Float64, y_right::Float64)
     mkpath(case_dir)
@@ -474,41 +418,43 @@ function run_all()
         graph = crack_graph(Ω,V_d)
         left = notch_node(graph,A_LEFT,y_left)
         right = notch_node(graph,W-A_RIGHT,y_right)
-        Hplus = CellState(0.0,dΩ)
         history = fatigue_state(dΩ)
+        Hplus = CellState(0.0,history.points)
         result = RunResult(case_label=case_label, y_left=y_left, y_right=y_right)
         run_t0 = time()
         next_vtk_idx = 1
         levels = cycle_levels(U_MAX,R_RATIO,N_STEPS_PER_CYCLE)
         fixed(x) = VectorValue(0.0,0.0)
-        function displacement(s,load)
-            top(x) = VectorValue(0.0,load)
-            U_u = TrialFESpace(V_u,[fixed,top,fixed])
-            elastic_fatigue_displacement(s,U_u,V_u,dΩ)
-        end
-        function snapshot(name, u, s)
-            α = project_field(history.accumulated,model,dΩ,0)
-            f = project_field(history.factor,model,dΩ,0)
-            Hfield = project_field(Hplus,model,dΩ,0)
-            writevtk(Ω,joinpath(case_dir,name),
+        top(x) = VectorValue(0.0,U_MAX)
+        U_peak = TrialFESpace(V_u,[fixed,top,fixed])
+        project = l2_projector(model, dΩ, order)
+        project_cell = l2_projector(model, dΩ, 0)
+        solve_at1 = at1_solver(V_d, U_d, dΩ)
+        snapshot = step_vtu() do base, u, s
+            α = project_cell(history.accumulated)
+            f = project_cell(history.factor)
+            Hfield = project_cell(Hplus)
+            writevtk(Ω,base,
                      cellfields=["d"=>1.0-s,"u"=>u,"H"=>Hfield,"sigmaeq"=>sigmaeq ∘ symmetric_gradient(u),
                                  "alpha_bar"=>α,"alpha"=>α,"falpha"=>f],nsubcells=4)
         end
 
         MAX_CYCLES > 0 || error("MAX_CYCLES must be positive")
         gap0 = ligament_gap(A_LEFT,W-A_RIGHT)
-        uh_last = displacement(sh,last(levels))
+        peak = elastic_fatigue_displacement(sh,U_peak,V_u,dΩ)
+        uh_last = scaled_displacement(peak,V_u,last(levels))
         for cycle in 1:MAX_CYCLES
             observe_elastic!(Hplus,history,sh,uh_last;preload=true)
             for u_val in levels
-                uh = displacement(sh,u_val)
+                uh = scaled_displacement(peak,V_u,u_val)
                 observe_elastic!(Hplus,history,sh,uh)
             end
             commit_cycle!(history,1,αT)
-            factor = project_field(history.factor,model,dΩ,order)
-            driving = project_field(Hplus,model,dΩ,order)
-            sh = solve_at1(sh,driving,factor,V_d,U_d,dΩ)
-            uh_last = displacement(sh,last(levels))
+            factor = project(history.factor)
+            driving = project(Hplus)
+            sh = solve_at1(sh,driving,factor)
+            peak = elastic_fatigue_displacement(sh,U_peak,V_u,dΩ)
+            uh_last = scaled_displacement(peak,V_u,last(levels))
             damage = 1 .- get_free_dof_values(sh)
             # Overlapping x projections alone do not establish crack coalescence.
             left_tip,seen = connected_front(graph,damage,left,D_CRACK)
@@ -539,13 +485,13 @@ function run_all()
 
             bridge_progress = clamp((gap0 - gap_now) / max(gap0, 1e-12), 0.0, 1.0)
             if cycle % 20 == 0
-                snapshot(@sprintf("result_cycle%04d",cycle), uh_last, sh)
+                snapshot(cycle,joinpath(case_dir,@sprintf("result_cycle%04d",cycle)),uh_last,sh)
             end
             while next_vtk_idx <= length(VTK_BRIDGE_LEVELS) &&
                   bridge_progress >= VTK_BRIDGE_LEVELS[next_vtk_idx]
                 tag = @sprintf("result_bridge%02d_cycle%04d",
                                round(Int,100*VTK_BRIDGE_LEVELS[next_vtk_idx]),cycle)
-                snapshot(tag,uh_last,sh)
+                snapshot(cycle,joinpath(case_dir,tag),uh_last,sh)
                 next_vtk_idx += 1
             end
             if cycle >= STAGNATION_WINDOW && dmax_now >= 0.999 && f_min <= 1e-6 &&
@@ -570,7 +516,7 @@ function run_all()
         end
 
         if uh_last !== nothing
-            snapshot("result_final",uh_last,sh)
+            snapshot(MAX_CYCLES,joinpath(case_dir,"result_final"),uh_last,sh)
             s_qp_final = evaluate(sh, cell_pts)
             d_cell_final = [1.0 - mean(s_qp_final[i]) for i in 1:length(s_qp_final)]
             save_damage_plot(

@@ -96,6 +96,8 @@ end
     return G * sqrt(2 * ((x-y)^2 + (y-e33)^2 + (e33-x)^2 + 6*e[1,2]^2))
 end
 
+include(joinpath(@__DIR__, "..", "_step_vtu.jl"))
+
 function elastic_fields(d, u, history, G)
     q(e) = effective_mises(e, G)
     return ["d"=>d, "u"=>u, "uh"=>u, "H"=>history, "sigmaeq"=>q ∘ symmetric_gradient(u)]
@@ -134,53 +136,7 @@ end
            G * (max(mean + radius, 0.0)^2 + max(mean - radius, 0.0)^2)
 end
 
-function elastic_increment(dh, history, U_u, V_u, U_d, V_d, Ω, dΩ, points, C,
-                           load, λ, G, gc, ell, eta, split; stopped=()->false)
-    degradation(z) = (1 - z)^2 + eta
-    function equilibrium(d)
-        g = degradation ∘ d
-        a(u,v) = ∫(g * ((C ⊙ symmetric_gradient(u)) ⊙ symmetric_gradient(v))) * dΩ
-        b(v) = ∫(VectorValue(0.0,0.0) ⋅ v) * dΩ
-        solve(AffineFEOperator(a,b,U_u,V_u))
-    end
-    # P1 triangles have constant strain. Hold the committed history fixed
-    # during the staggered solve, then update it at equilibrium.
-    trial_history = similar(history)
-    function driving!(u)
-        strains = evaluate(symmetric_gradient(u),points)
-        for i in eachindex(history)
-            trial_history[i] = max(history[i],elastic_drive(strains[i][1],λ,G,split))
-        end
-        CellField(trial_history,Ω)
-    end
-    lower = get_free_dof_values(dh)
-    previous_u = nothing
-    for iteration in 1:2500
-        stopped() && return nothing
-        uh = equilibrium(dh)
-        H = driving!(uh)
-        a(d,q) = ∫((gc/ell + 2H)*d*q + gc*ell*(∇(d) ⋅ ∇(q))) * dΩ
-        b(q) = ∫(2H*q) * dΩ
-        candidate = solve(AffineFEOperator(a,b,U_d,V_d))
-        values = get_free_dof_values(candidate)
-        all(isfinite,values) || error("Non-finite phase field at displacement $load")
-        values .= clamp.(values,lower,1.0)
-        u = get_free_dof_values(uh)
-        du = isnothing(previous_u) ? Inf : norm(u-previous_u)/max(norm(u),eps())
-        dd = norm(values-get_free_dof_values(dh))/max(norm(values),eps())
-        dh = FEFunction(U_d,values)
-        if max(du,dd) < 1e-3
-            uh = equilibrium(dh)
-            H = driving!(uh)
-            stress = (degradation ∘ dh) * (C ⊙ symmetric_gradient(uh))
-            reaction = conjugate_force(uh,stress,load,dΩ)
-            copyto!(history,trial_history)
-            return uh,dh,H,reaction
-        end
-        previous_u = u
-    end
-    error("Staggered solve did not converge at displacement $load mm")
-end
+include(joinpath(@__DIR__, "..", "_elastic_increment.jl"))
 
 function create_mesh()
     mkpath(OUTPUT_DIR)
@@ -374,6 +330,9 @@ function run_case(model, Ω, dΩ, cell_coords, V_u, V_d, U_d, case)
 
     crack_started = false
     F_onset = 0.0
+    snapshot = step_vtu() do base, d, u, H
+        writevtk(Ω, base, cellfields=elastic_fields(d, u, H, G_mat), nsubcells=4)
+    end
     next_vtk_level = 1
     uh = nothing
     run_t0 = time()
@@ -383,13 +342,14 @@ function run_case(model, Ω, dΩ, cell_coords, V_u, V_d, U_d, case)
     println("-"^70)
 
     loads = monotone_loads(u_end, Δu_fine; coarse_steps=N_STEPS_COARSE, coarse_increment=Δu_coarse)
+    assembly = elastic_assembly(V_u,V_d,dΩ)
     for (step,u_current) in enumerate(loads)
         u_bc_bottom(x) = VectorValue(0.0, 0.0)
         u_bc_top(x)    = VectorValue(0.0, u_current)
         U_u = TrialFESpace(V_u, [u_bc_bottom, u_bc_top])
 
         uh, dh, H_fe, F_y = elastic_increment(dh, H_vals, U_u, V_u, U_d, V_d, Ω, dΩ, cell_pts,
-            C_elastic, u_current, λ_mat, G_mat, Gc, l0, case.eta_k, case.split)
+            C_elastic, u_current, λ_mat, G_mat, Gc, l0, case.eta_k, case.split; assembly)
         F_kN = F_y * 1e-3
         d_max = maximum(get_free_dof_values(dh))
 
@@ -406,7 +366,7 @@ function run_case(model, Ω, dΩ, cell_coords, V_u, V_d, U_d, case)
             crack_started = true
             F_onset = max(F_y, F_STOP_TOL)
             fname = joinpath(OUTPUT_DIR, @sprintf("result_onset_%s_step%04d", case.tag, step))
-            writevtk(Ω, fname, cellfields=elastic_fields(dh, uh, H_fe, G_mat), nsubcells=4)
+            snapshot(step, fname, dh, uh, H_fe)
         end
 
         while SAVE_VTK && crack_started && next_vtk_level <= length(VTK_FORCE_DROP_LEVELS) &&
@@ -414,7 +374,7 @@ function run_case(model, Ω, dΩ, cell_coords, V_u, V_d, U_d, case)
             target_ratio = VTK_FORCE_DROP_LEVELS[next_vtk_level]
             fname = joinpath(OUTPUT_DIR,
                              @sprintf("result_drop%02d_%s_step%04d", round(Int, 100 * target_ratio), case.tag, step))
-            writevtk(Ω, fname, cellfields=elastic_fields(dh, uh, H_fe, G_mat), nsubcells=4)
+            snapshot(step, fname, dh, uh, H_fe)
             next_vtk_level += 1
         end
 
@@ -425,8 +385,7 @@ function run_case(model, Ω, dΩ, cell_coords, V_u, V_d, U_d, case)
     end
 
     if SAVE_VTK
-        writevtk(Ω, joinpath(OUTPUT_DIR, "result_final_$(case.tag)"),
-                 cellfields=elastic_fields(dh, uh, H_fe, G_mat), nsubcells=4)
+        snapshot(length(u_history), joinpath(OUTPUT_DIR, "result_final_$(case.tag)"), dh, uh, H_fe)
     end
 
     step_history = collect(1:length(u_history))

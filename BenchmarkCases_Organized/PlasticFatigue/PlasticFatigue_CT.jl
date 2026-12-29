@@ -236,6 +236,16 @@ function copy_plastic_state(ps::PlasticStateData)
     return PlasticStateData(ps.εp, ps.εp33, ps.εp_eq, ps.α, ps.α33)
 end
 
+function copy_plastic_state!(dest, src)
+    dest.εp = src.εp
+    dest.εp33 = src.εp33
+    dest.εp_eq = src.εp_eq
+    dest.α = src.α
+    dest.α33 = src.α33
+end
+
+include(joinpath(@__DIR__, "..", "_plastic_picard.jl"))
+
 function yield_stress(εp_eq::Float64)
     return mat.σy0 + mat.Q∞ * (1.0 - exp(-mat.b * εp_eq))
 end
@@ -384,12 +394,8 @@ function phase_field_degradation(s::Real)
     return (1.0 - s)^2 + η_stab
 end
 
-function project_to_fe_space(q, V_proj, dΩ)
-    a(u, v) = ∫(u * v) * dΩ
-    b(v) = ∫(v * q) * dΩ
-    op = AffineFEOperator(a, b, V_proj, V_proj)
-    return solve(op)
-end
+include(joinpath(@__DIR__, "..", "_l2_projection.jl"))
+include(joinpath(@__DIR__, "..", "_step_vtu.jl"))
 
 function create_CT_mesh(h_fine_local::Float64, h_coarse_local::Float64; output_dir::String = OUTPUT_DIR)
     println("\nGenerating the CT mesh (Xie geometry)...")
@@ -525,75 +531,27 @@ function save_cell_scalar_png(cell_coords, vals::Vector{Float64};
     savefig(p, output_file)
 end
 
-function compute_elastoplastic_stress!(uh, sh, plastic_states::Vector{PlasticStateData}, Ω; cell_points = nothing, update_state::Bool = true)
-    n_cells = num_cells(Ω)
-    cell_points === nothing && (cell_points = get_cell_points(CellQuadrature(Ω, 2)))
-    εh = ε(uh)
-    ε_at_qp = evaluate(εh, cell_points)
-    s_at_qp = evaluate(sh, cell_points)
-    σ_values = Vector{SymTensorValue{2,Float64,3}}(undef, n_cells)
-    for i in 1:n_cells
-        ε_cell = ε_at_qp[i][1]
-        s_cell = clamp(s_at_qp[i][1], 0.0, 1.0)
-        σ_values[i] = return_mapping_chaboche!(ε_cell, plastic_states[i], s_cell; update_state = update_state)
-    end
-    return σ_values
-end
-
 function solve_displacement_step_picard(
-    sh, plastic_states::Vector{PlasticStateData},
-    t_val::Float64, V_u, U_u, dΩ, dΓ_upper, dΓ_lower, lengths, Ω,
-    uh_prev, t_prev::Float64 = 0.0;
-    cell_points_cache = nothing
+    system, plastic_states::Vector{PlasticStateData}, t_val::Float64, U_u,
+    dΓ_upper, dΓ_lower, lengths, uh_prev, t_prev::Float64
 )
-    g_s(s) = (1.0 - s)^2 + η_stab
-    n_cells = num_cells(Ω)
-    plastic_work = [copy_plastic_state(ps) for ps in plastic_states]
+    restore_states!(system.work, plastic_states)
     Δt = t_val - t_prev
     n_substeps = max(1, ceil(Int, abs(Δt) / 50.0))
     uh = uh_prev
-
     for substep in 1:n_substeps
         t_current = t_prev + Δt * substep / n_substeps
         t_upper_func(x) = VectorValue(0.0, +t_current/lengths[1])
         t_lower_func(x) = VectorValue(0.0, -t_current/lengths[2])
-        plastic_substep_start = [copy_plastic_state(ps) for ps in plastic_work]
-
-        for picard in 1:1000
-            u_old = copy(get_free_dof_values(uh))
-            σp_vals = Vector{SymTensorValue{2,Float64,3}}(undef, n_cells)
-            for i in 1:n_cells
-                σp_in = C_tensor ⊙ plastic_work[i].εp
-                add = mat.λ * plastic_work[i].εp33
-                σp_vals[i] = σp_in + SymTensorValue{2,Float64}(add, 0.0, add)
-            end
-            σp_field = CellField(σp_vals, Ω)
-            a(u, v) = ∫((g_s ∘ sh) * (C_tensor ⊙ ε(u)) ⊙ ε(v)) * dΩ
-            l(v) = ∫(t_upper_func ⋅ v) * dΓ_upper + ∫(t_lower_func ⋅ v) * dΓ_lower +
-                   ∫((g_s ∘ sh) * σp_field ⊙ ε(v)) * dΩ
-            op = AffineFEOperator(a, l, U_u, V_u)
-            uh = solve(op)
-
-            for i in 1:n_cells
-                plastic_work[i].εp   = plastic_substep_start[i].εp
-                plastic_work[i].εp33  = plastic_substep_start[i].εp33
-                plastic_work[i].εp_eq = plastic_substep_start[i].εp_eq
-                plastic_work[i].α    = plastic_substep_start[i].α
-                plastic_work[i].α33  = plastic_substep_start[i].α33
-            end
-            compute_elastoplastic_stress!(uh, sh, plastic_work, Ω; cell_points = cell_points_cache, update_state = true)
-            Δrel = norm(get_free_dof_values(uh) - u_old) / (norm(get_free_dof_values(uh)) + 1e-10)
-            Δrel < 1e-3 && break
-            picard == 1000 && error("CT equilibrium failed at $t_current N/mm")
+        # Both pin restraints are homogeneous, only the tractions change.
+        traction(v) = ∫(t_upper_func ⋅ v) * dΓ_upper + ∫(t_lower_func ⋅ v) * dΓ_lower
+        load = assemble_vector(traction, system.assembler, system.V)
+        uh = picard_substep!(system, U_u, load, uh, 1e-3,
+                             "CT equilibrium failed at $t_current N/mm") do e, ps, d
+            return_mapping_chaboche!(e, ps, d)
         end
     end
-    for i in 1:n_cells
-        plastic_states[i].εp   = plastic_work[i].εp
-        plastic_states[i].εp33 = plastic_work[i].εp33
-        plastic_states[i].εp_eq = plastic_work[i].εp_eq
-        plastic_states[i].α    = plastic_work[i].α
-        plastic_states[i].α33  = plastic_work[i].α33
-    end
+    restore_states!(plastic_states, system.work)
     return uh
 end
 
@@ -658,16 +616,15 @@ function run_simulation(;
     reffe_s = ReferenceFE(lagrangian, Float64, order)
     V_s = TestFESpace(model, reffe_s, conformity = :H1)
     U_s = TrialFESpace(V_s)
-    reffe_dg0 = ReferenceFE(lagrangian, Float64, 0)
-    V_dg0 = FESpace(model, reffe_dg0, conformity = :L2)
-    reffe_L2 = ReferenceFE(lagrangian, Float64, order)
-    V_L2 = FESpace(model, reffe_L2, conformity = :L2)
+    project_cell = l2_projector(model, dΩ, 0)
+    project = l2_projector(model, dΩ, order)
     quad_cache = CellQuadrature(Ω, 2)
     cell_points_cache = get_cell_points(quad_cache)
     n_cells = num_cells(Ω)
     println("  Elements: $(n_cells)")
 
     plastic_states = [PlasticStateData() for _ in 1:n_cells]
+    buffers = picard_buffers(plastic_states, C_tensor, mat.λ, V_u, dΩ, Ω, cell_points_cache)
     HI, HII, H = zeros(n_cells), zeros(n_cells), zeros(n_cells)
     history = fatigue_state(dΩ)
     sh = interpolate_everywhere(x -> 0.0, U_s)
@@ -698,14 +655,13 @@ function run_simulation(;
     loaded_damage = sh
     drive = zeros(n_cells)
 
-    function snapshot(tag)
-        strain = evaluate(ε(uh),cell_points_cache)
-        vm = [first(von_mises_eq_3d(elastic_stress_plane_strain(strain[i][1],plastic_states[i])...))
+    snapshot = step_vtu() do base
+        vm = [first(von_mises_eq_3d(elastic_stress_plane_strain(buffers.strain[i],plastic_states[i])...))
               for i in 1:n_cells]
         p = [ps.εp_eq for ps in plastic_states]
-        αfield = project_to_fe_space(history.accumulated,V_dg0,dΩ)
-        ffield = project_to_fe_space(history.factor,V_dg0,dΩ)
-        writevtk(Ω,joinpath(output_dir,tag),cellfields=[
+        αfield = project_cell(history.accumulated)
+        ffield = project_cell(history.factor)
+        writevtk(Ω,base,cellfields=[
             "u"=>uh, "s"=>sh, "d"=>sh, "d_at_load"=>loaded_damage,
             "HI"=>CellField(HI,Ω), "HII"=>CellField(HII,Ω), "H"=>CellField(H,Ω),
             "epspeq"=>CellField(p,Ω), "psip"=>CellField(plastic_strain_energy.(p),Ω),
@@ -716,21 +672,21 @@ function run_simulation(;
     while current_cycle < N_TOTAL
         actual_jump = next_cycle_jump(current_cycle, N_TOTAL, CYCLE_JUMP)
         loaded_damage = sh
+        system = picard_system(loaded_damage, buffers)
         for j in 0:length(levels)
             # Equilibrate the minimum load at current damage before measuring the range.
             t_val = j == 0 ? last(levels) : levels[j]
-            uh = solve_displacement_step_picard(sh,plastic_states,t_val,V_u,U_u,dΩ,
-                dΓ_upper,dΓ_lower,lengths,Ω,uh,t_prev;cell_points_cache)
+            uh = solve_displacement_step_picard(system,plastic_states,t_val,U_u,
+                dΓ_upper,dΓ_lower,lengths,uh,t_prev)
             t_prev = t_val
-            strains = evaluate(ε(uh),cell_points_cache)
             for i in 1:n_cells
                 ps = plastic_states[i]
-                e = strains[i][1] - ps.εp
+                e = system.strain[i] - ps.εp
                 ψI,ψII = spectral_parts(e,-ps.εp33)
                 drive[i] = ψI + ψII
-            if beta_TQ != 0
-                drive[i] += beta_TQ * plastic_strain_energy(ps.εp_eq)
-            end
+                if beta_TQ != 0
+                    drive[i] += beta_TQ * plastic_strain_energy(ps.εp_eq)
+                end
                 H[i] = max(H[i],drive[i])
                 HI[i] = max(HI[i],ψI)
                 HII[i] = max(HII[i],ψII)
@@ -738,7 +694,7 @@ function run_simulation(;
             observe_fatigue!(history,(phase_field_degradation ∘ sh)*CellField(drive,Ω);preload=j==0)
         end
         commit_cycle!(history,actual_jump,alpha_T)
-        factor = project_to_fe_space(history.factor,V_L2,dΩ)
+        factor = project(history.factor)
         # Table 8 specifies a single toughness. Separate histories apply only to
         # custom data with distinct mode-I and mode-II fracture energies.
         driving = GcI == GcII ? H ./ GcI : HI ./ GcI .+ HII ./ GcII
@@ -765,12 +721,12 @@ function run_simulation(;
         @printf("  Crack length a=%.3f mm  Δa=%.3f mm\n", x_tip, crack_length)
 
         if current_cycle in FIG13_CYCLES
-            snapshot(@sprintf("result_cycle%05d",current_cycle))
+            snapshot(current_cycle,joinpath(output_dir,@sprintf("result_cycle%05d",current_cycle)))
         end
         for i in eachindex(VTK_CRACK_FRACTIONS)
             if !saved_vtu[i] && crack_length >= VTK_CRACK_FRACTIONS[i] * target_da
                 tag = @sprintf("result_da%02d_cycle%05d", round(Int, 100 * VTK_CRACK_FRACTIONS[i]), current_cycle)
-                snapshot(tag)
+                snapshot(current_cycle,joinpath(output_dir,tag))
                 saved_vtu[i] = true
             end
         end
@@ -781,7 +737,7 @@ function run_simulation(;
         end
     end
 
-    snapshot("result_final")
+    snapshot(current_cycle,joinpath(output_dir,"result_final"))
     sh_qp = evaluate(sh, cell_points_cache)
     s_cell = [mean(sh_qp[i]) for i in eachindex(sh_qp)]
     save_cell_scalar_png(

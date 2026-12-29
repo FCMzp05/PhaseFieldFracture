@@ -118,15 +118,6 @@ function fatigue_state(dΩ)
       accumulated=CellState(0.0,points), factor=CellState(1.0,points))
 end
 
-# Eqs. (28)–(31). Preload sets the reference without adding to the cycle range.
-function observe_fatigue!(history, instant; preload=false)
-    function observe(previous,increment,current)
-        change = preload ? 0.0 : max(current-previous,0.0)
-        return true, current, increment + change
-    end
-    update_state!(observe,history.previous,history.increment,instant)
-end
-
 function commit_cycle!(history, jump, threshold)
     jump > 0 || throw(ArgumentError("Cycle jump must be positive"))
     function commit(accumulated,increment,factor)
@@ -211,56 +202,8 @@ end
 
 @inline sigmaeq(e) = effective_mises(e, shear_modulus)
 
-function elastic_fatigue_displacement(s, trial, test, dΩ)
-    a(u,v) = ∫((phase_degradation ∘ s) *
-        ((C_mat ⊙ symmetric_gradient(u)) ⊙ symmetric_gradient(v))) * dΩ
-    b(v) = ∫(VectorValue(0.0,0.0) ⋅ v) * dΩ
-    solve(AffineFEOperator(a,b,trial,test))
-end
-
-@inline elastic_fatigue_energy(e) = amor_energy(e,lame_first,shear_modulus)
-
-function observe_elastic!(H, history, s, u; preload=false)
-    energy = elastic_fatigue_energy ∘ symmetric_gradient(u)
-    update_state!((old,value)->(true,max(old,value)),H,energy)
-    observe_fatigue!(history,(phase_degradation ∘ s)*energy;preload)
-end
-
-# Constrained Newton solve of Eq. (16) with the rational Mandal g.
-# The local and gradient terms both carry f. Intact material at low
-# energy stays on the upper bound, without an artificial history floor.
-function solve_at1(previous, H, f, V, U, dΩ)
-    upper = get_free_dof_values(previous)
-    x = copy(upper)
-    for iteration in 1:80
-        current = FEFunction(U,x)
-        gp = mandal_derivative ∘ current
-        gpp = mandal_curvature ∘ current
-        a(s,q) = ∫((3Gc*ls/4)*f*(∇(s) ⋅ ∇(q)) + gpp*H*s*q) * dΩ
-        b(q) = ∫(((3Gc/(8ls))*f + (gpp*current-gp)*H)*q) * dΩ
-        op = AffineFEOperator(a,b,U,V)
-        A, rhs = get_matrix(op), get_vector(op)
-        residual = A*x - rhs
-        scale = diag(A)
-        all(isfinite,residual) && all(>(0),scale) ||
-            error("Invalid AT1 tangent or residual. Check material parameters.")
-        projected = clamp.(x .- residual ./ scale,0.0,upper)
-        maximum(abs,projected-x) < 1e-9 && return current
-        free = findall(i->(x[i]>0 || residual[i]<0) &&
-                          (x[i]<upper[i] || residual[i]>0),eachindex(x))
-        step = A[free,free] \ residual[free]
-        x[free] .= clamp.(x[free] .- step,0.0,upper[free])
-    end
-    error("AT1 phase solve did not converge")
-end
-
-function project_field(q, model, dΩ, order)
-    reffe = ReferenceFE(lagrangian, Float64, order)
-    V = FESpace(model, reffe, conformity=:L2)
-    a(u,v) = ∫(u*v) * dΩ
-    b(v) = ∫(v*q) * dΩ
-    solve(AffineFEOperator(a,b,V,V))
-end
+include(joinpath(@__DIR__, "..", "_l2_projection.jl"))
+include(joinpath(@__DIR__, "..", "_elastic_fatigue.jl"))
 
 function create_mesh(mesh_file::String)
     gmsh.initialize()
@@ -375,55 +318,63 @@ function run_case(model, case_label::String, R_ratio::Float64, output_dir::Strin
     V_u = TestFESpace(model, ReferenceFE(lagrangian, VectorValue{2,Float64}, order);
         conformity=:H1, dirichlet_tags=["LeftSupport","RightSupport","LoadLine"],
         dirichlet_masks=[(false,true), (true,true), (false,true)])
-    function displacement(s,load)
-        fixed(x) = VectorValue(0.0,0.0)
-        down(x) = VectorValue(0.0,-load)
-        U_u = TrialFESpace(V_u,[fixed,fixed,down])
-        elastic_fatigue_displacement(s,U_u,V_u,dΩ)
+    fixed(x) = VectorValue(0.0,0.0)
+    down(x) = VectorValue(0.0,-U_MAX)
+    U_peak = TrialFESpace(V_u,[fixed,fixed,down])
+    project = l2_projector(model, dΩ, order)
+    solve_at1 = at1_solver(V_s, U_s, dΩ)
+    function peak_response(s)
+        u = elastic_fatigue_displacement(s,U_peak,V_u,dΩ)
+        stress = (phase_degradation ∘ s) * (C_mat ⊙ symmetric_gradient(u))
+        return u, conjugate_force(u,stress,U_MAX,dΩ)
     end
+    # The historical frac_energy column records crack surface per unit thickness (mm).
+    crack_surface(s) = sum(∫((3/8)*((1-s)/ls + ls*(∇(s) ⋅ ∇(s)))) * dΩ)
 
     graph = crack_graph(Ω,V_s)
     root = notch_node(graph,L/2,CH)
     sh = interpolate_everywhere(x->1.0,U_s)
-    Hplus = CellState(0.0,dΩ)
     history = fatigue_state(dΩ)
+    Hplus = CellState(0.0,history.points)
     levels = cycle_levels(U_MAX,R_ratio,N_STEPS_PER_CYCLE)
     cycles, advance, loads, displacements = [0.0], [0.0], [0.0], [0.0]
-    probe = VectorValue(L/2,2CH)
+    # Locate the probe with the same discontinuous cell field as the output.
+    cell_ids = CellField(Float64.(1:num_cells(Ω)),Ω)
+    probe_cell = round(Int,evaluate(cell_ids,VectorValue(L/2,2CH)))
     tip = (L/2,CH)
     open(joinpath(output_dir,"history.csv"),"w") do io
         println(io,"step,time,cycle,u_app,load,x_tip,y_tip,delta_a,alpha_bar,f_degrad,frac_energy")
         println(io,join((0,0,0,0,0,L/2,CH,0,0,1,0),','))
+        peak, peak_force = peak_response(sh)
+        surface = crack_surface(sh)
         for cycle in 1:N_CYCLES
             if R_ratio > 0
-                preload = displacement(sh,last(levels))
+                preload = scaled_displacement(peak,V_u,last(levels))
                 observe_elastic!(Hplus,history,sh,preload;preload=true)
             end
             for (i,v) in enumerate(levels)
                 step = (cycle-1)*N_STEPS_PER_CYCLE + i
                 count = step/N_STEPS_PER_CYCLE
-                uh = displacement(sh,v)
+                uh = scaled_displacement(peak,V_u,v)
                 observe_elastic!(Hplus,history,sh,uh)
                 if i == N_STEPS_PER_CYCLE
                     commit_cycle!(history,1,αT)
-                    Hfield = project_field(Hplus,model,dΩ,order)
-                    factor = project_field(history.factor,model,dΩ,order)
-                    sh = solve_at1(sh,Hfield,factor,V_s,U_s,dΩ)
-                    uh = displacement(sh,v)
+                    Hfield = project(Hplus)
+                    factor = project(history.factor)
+                    sh = solve_at1(sh,Hfield,factor)
+                    surface = crack_surface(sh)
+                    peak, peak_force = peak_response(sh)
+                    uh = scaled_displacement(peak,V_u,v)
                     damage = 1 .- get_free_dof_values(sh)
                     # Crack extension is measured vertically from the notch tip.
                     tip,_ = connected_front(graph,damage,root,1-DAMAGE_TOL;axis=2)
                 end
-                stress = (phase_degradation ∘ sh) * (C_mat ⊙ symmetric_gradient(uh))
-                load = v == 0 ? 0.0 : conjugate_force(uh,stress,v,dΩ)
+                load = (v / U_MAX) * peak_force
                 # Cell averages preserve bounds at VTU vertices and avoid a global solve per substep.
                 accumulated = evaluate(history.accumulated,history.points)
                 increment = evaluate(history.increment,history.points)
-                total = CellField([mean(a)+mean(b) for (a,b) in zip(accumulated,increment)],Ω)
-                αprobe = max(0.0, evaluate(total,probe))
+                αprobe = max(0.0, mean(accumulated[probe_cell]) + mean(increment[probe_cell]))
                 fprobe = fatigue_factor(αprobe,αT)
-                # The historical frac_energy column records the AT1 crack surface per unit thickness (mm).
-                surface = sum(∫((3/8)*((1-sh)/ls + ls*(∇(sh) ⋅ ∇(sh)))) * dΩ)
                 push!(cycles,count)
                 push!(advance,tip[2]-CH)
                 push!(loads,load)
@@ -432,6 +383,7 @@ function run_case(model, case_label::String, R_ratio::Float64, output_dir::Strin
                                  tip[2]-CH,αprobe,fprobe,surface),','))
                 if i == N_STEPS_PER_CYCLE
                     if cycle % SAVE_CYCLE_INTERVAL == 0 || cycle in (1,120,280,400,N_CYCLES)
+                        total = CellField([mean(a)+mean(b) for (a,b) in zip(accumulated,increment)],Ω)
                         f_out = CellField([mean(v) for v in evaluate(history.factor,history.points)],Ω)
                         writevtk(Ω,joinpath(output_dir,@sprintf("cycle_%04d",cycle)),
                             cellfields=["u"=>uh,"uh"=>uh,"s"=>sh,"d"=>1.0-sh,

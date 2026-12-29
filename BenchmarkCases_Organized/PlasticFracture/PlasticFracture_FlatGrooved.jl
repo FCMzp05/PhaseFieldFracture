@@ -141,6 +141,14 @@ function copy_plastic_state(ps::PlasticStateData)
     return PlasticStateData(ps.εp, ps.εp33, ps.εp_eq)
 end
 
+function copy_plastic_state!(dest, src)
+    dest.εp = src.εp
+    dest.εp33 = src.εp33
+    dest.εp_eq = src.εp_eq
+end
+
+include(joinpath(@__DIR__, "..", "_plastic_picard.jl"))
+
 function yield_stress(εp_eq::Float64, mat::MaterialData)
     return mat.σy0 + mat.H_hard * εp_eq
 end
@@ -335,11 +343,6 @@ end
     return G * sqrt(2 * ((x-y)^2 + (y-e33)^2 + (e33-x)^2 + 6*e[1,2]^2))
 end
 
-@inline function plastic_eigenstress(C, λ, state)
-    a = λ * state.εp33
-    return (C ⊙ state.εp) + SymTensorValue{2,Float64}(a, 0.0, a)
-end
-
 # For prescribed displacements proportional to one scalar load and no
 # tractions, u / load is a valid virtual displacement of unit amplitude.
 function conjugate_force(uh, stress, load, dΩ)
@@ -349,80 +352,9 @@ function conjugate_force(uh, stress, load, dΩ)
     return force
 end
 
-function ductile_increment(replay, dh, states, history, mat, C, V_d, U_d, Ω, dΩ, points)
-    committed_d = dh
-    trial_H = similar(history)
-    function drive!(uh, trial)
-        strains = evaluate(symmetric_gradient(uh), points)
-        for i in eachindex(trial)
-            ps = trial[i]
-            elastic = strains[i][1] - ps.εp
-            ψplus = amor_energy(elastic, mat.λ, mat.G, -ps.εp33)
-            trial_H[i] = max(history[i], ψplus + plastic_strain_energy(ps.εp_eq, mat))
-        end
-        return CellField(trial_H, Ω)
-    end
+include(joinpath(@__DIR__, "..", "_ductile_increment.jl"))
 
-    # Each staggered trial replays the same physical increment, including
-    # its substeps. Only the final plastic state is committed.
-    for iteration in 1:max_stagger
-        trial = copy_plastic_state.(states)
-        uh = replay(dh, trial)
-        H = drive!(uh, trial)
-        next = solve_phase_field(committed_d, H, V_d, U_d, dΩ)
-        values = get_free_dof_values(next)
-        err = norm(values - get_free_dof_values(dh)) / max(norm(values), eps())
-        dh = next
-        if err < stagger_tol
-            accepted = copy_plastic_state.(states)
-            uh = replay(dh, accepted)
-            H = drive!(uh, accepted)
-            eigenstress = CellField([plastic_eigenstress(C, mat.λ, ps) for ps in accepted], Ω)
-            weight = (d -> (1-d)^2 + η_stab) ∘ dh
-            stress = weight * ((C ⊙ symmetric_gradient(uh)) - eigenstress)
-            copyto!(states, accepted)
-            copyto!(history, trial_H)
-            return uh, dh, H, stress
-        end
-    end
-    error("Ductile staggered solve did not converge after $max_stagger iterations")
-end
-
-function compute_elastoplastic_stress!(
-    uh, dh, plastic_states::Vector{PlasticStateData},
-    mat::MaterialData, Ω, update::Bool;
-    cell_points=nothing
-)
-    nc = num_cells(Ω)
-    if cell_points === nothing
-        quad = CellQuadrature(Ω, 2)
-        cell_points = get_cell_points(quad)
-    end
-    εh = ε(uh)
-    ε_qp = evaluate(εh, cell_points)
-    d_qp = evaluate(dh, cell_points)
-
-    σ_vals = Vector{SymTensorValue{2,Float64,3}}(undef, nc)
-    sse_vals = zeros(nc)
-    for i in 1:nc
-        ε_cell = ε_qp[i][1]
-        d_cell = clamp(d_qp[i][1], 0.0, 1.0)
-        σ_vals[i], sse_vals[i] = return_mapping!(ε_cell, plastic_states[i], mat, d_cell, update_state=update)
-    end
-    return σ_vals, sse_vals
-end
-
-function solve_displacement(
-    dh, plastic_states::Vector{PlasticStateData},
-    mat::MaterialData, C_tensor,
-    u_val::Float64, V_u, dΩ, Ω,
-    uh_prev, u_prev::Float64;
-    cell_points_cache=nothing
-)
-    g_d(d) = (1 - d)^2 + η_stab
-    nc = num_cells(Ω)
-    plastic_work = [copy_plastic_state(ps) for ps in plastic_states]
-
+function solve_displacement(system, mat, u_val, uh_prev, u_prev)
     Δu_step = u_val - u_prev
     n_sub = max(1, ceil(Int, abs(Δu_step) / 0.002))
     uh = uh_prev
@@ -431,64 +363,15 @@ function solve_displacement(
         u_cur = u_prev + Δu_step * sub / n_sub
         u_bottom(x) = VectorValue(0.0, 0.0)
         u_top(x) = VectorValue(0.0, u_cur)
-        U_u_cur = TrialFESpace(V_u, [u_bottom, u_top])
+        U_u_cur = TrialFESpace(system.V, [u_bottom, u_top])
 
-        plastic_sub_start = [copy_plastic_state(ps) for ps in plastic_work]
-
-        for picard in 1:1000
-            u_old = copy(get_free_dof_values(uh))
-
-            σp_vals = Vector{SymTensorValue{2,Float64,3}}(undef, nc)
-            for i in 1:nc
-                σp_vals[i] = plastic_eigenstress(C_tensor, mat.λ, plastic_work[i])
-            end
-            σp_field = CellField(σp_vals, Ω)
-
-            a(u, v) = ∫((g_d ∘ dh) * (C_tensor ⊙ ε(u)) ⊙ ε(v)) * dΩ
-            l(v) = ∫((g_d ∘ dh) * σp_field ⊙ ε(v)) * dΩ
-
-            op = AffineFEOperator(a, l, U_u_cur, V_u)
-            uh = solve(op)
-
-            for i in 1:nc
-                plastic_work[i].εp = plastic_sub_start[i].εp
-                plastic_work[i].εp33 = plastic_sub_start[i].εp33
-                plastic_work[i].εp_eq = plastic_sub_start[i].εp_eq
-            end
-            compute_elastoplastic_stress!(uh, dh, plastic_work, mat, Ω, true,
-                                          cell_points=cell_points_cache)
-
-            u_change = norm(get_free_dof_values(uh) - u_old) / (norm(get_free_dof_values(uh)) + 1e-10)
-            u_change < 1e-5 && break
-            picard == 1000 && error("Plastic equilibrium failed at displacement $u_cur")
+        load = displacement_rhs(system, U_u_cur)
+        uh = picard_substep!(system, U_u_cur, load, uh, 1e-5,
+                             "Plastic equilibrium failed at displacement $u_cur") do e, ps, d
+            return_mapping!(e, ps, mat, d)
         end
     end
-
-    for i in 1:nc
-        plastic_states[i].εp = plastic_work[i].εp
-        plastic_states[i].εp33 = plastic_work[i].εp33
-        plastic_states[i].εp_eq = plastic_work[i].εp_eq
-    end
     return uh
-end
-
-function solve_phase_field(dh_prev, H_field, V_d, U_d, dΩ)
-    a(d, φ) = ∫(
-        (Gc / lc + 2.0 * H_field) * d * φ +
-        Gc * lc * ∇(d) ⋅ ∇(φ)
-    ) * dΩ
-    b(φ) = ∫(2.0 * H_field * φ) * dΩ
-
-    op = AffineFEOperator(a, b, U_d, V_d)
-    dh_solved = solve(op)
-
-    d_new = get_free_dof_values(dh_solved)
-    d_old = get_free_dof_values(dh_prev)
-    for i in eachindex(d_new)
-        isfinite(d_new[i]) || error("Non-finite damage at degree of freedom $i")
-        d_new[i] = clamp(max(d_new[i], d_old[i]), 0.0, 1.0)
-    end
-    return FEFunction(U_d, d_new)
 end
 
 function plot_mesh_png(Ω, output_dir)
@@ -532,48 +415,6 @@ function plot_cell_scalar_png(cell_coords, cell_values::Vector{Float64};
           linecolor=:transparent, linewidth=0.0, label=false)
     savefig(p, out_file)
     closeall()
-end
-
-function save_snapshot(
-    tag::String,
-    uh,
-    dh,
-    plastic_states,
-    mat,
-    H_prev,
-    Ω,
-    cell_points_cache,
-    cell_coords,
-    output_dir
-)
-    d_qp = evaluate(dh, cell_points_cache)
-    d_vals = [clamp(mean(d_qp[i]), 0.0, 1.0) for i in eachindex(d_qp)]
-    epspeq_vals = [ps.εp_eq for ps in plastic_states]
-    strains = evaluate(ε(uh), cell_points_cache)
-    vm = [effective_mises(strains[i][1] - ps.εp, mat.G, -ps.εp33)
-          for (i, ps) in enumerate(plastic_states)]
-    energy = [plastic_strain_energy(p, mat) for p in epspeq_vals]
-
-    plot_cell_scalar_png(
-        cell_coords, d_vals,
-        title="Damage d | $(tag)",
-        out_file=joinpath(output_dir, "damage_$(tag).png"),
-        cmap=:jet, dpi=150, vmin=0.0, vmax=1.0
-    )
-
-    writevtk(
-        Ω,
-        joinpath(output_dir, "result_$(tag)"),
-        cellfields=[
-            "d" => dh,
-            "u" => uh,
-            "epspeq" => CellField(epspeq_vals, Ω),
-            "psip" => CellField(energy, Ω),
-            "sigmaeq" => CellField(vm, Ω),
-            "H" => H_prev
-        ],
-        nsubcells=4
-    )
 end
 
 function plot_force_displacement_single(u_hist, f_hist, output_dir, scan_case::HisoScanCase)
@@ -660,6 +501,7 @@ function run_single_case(scan_case::HisoScanCase)
     println("  Elements: $(nc)")
 
     plastic_states = [PlasticStateData() for _ in 1:nc]
+    buffers = picard_buffers(plastic_states, C_tensor, mat.λ, V_u, dΩ, Ω, cell_points_cache)
     history = zeros(nc)
     H_prev = CellField(history, Ω)
 
@@ -679,6 +521,14 @@ function run_single_case(scan_case::HisoScanCase)
     u_prev = 0.0
     peak_force_kN = -Inf
     reaction_stop_trigger_step::Union{Nothing,Int} = nothing
+    save_snapshot = ductile_snapshots(buffers, plastic_states, mat, case_dir) do tag, d_vals, epspeq_vals
+        plot_cell_scalar_png(
+            cell_coords, d_vals,
+            title="Damage d | $(tag)",
+            out_file=joinpath(case_dir, "damage_$(tag).png"),
+            cmap=:jet, dpi=150, vmin=0.0, vmax=1.0
+        )
+    end
     snapshot_done = falses(length(SNAPSHOT_DAMAGE_LEVELS))
 
     println("\nStarting monotonic tension...")
@@ -686,10 +536,9 @@ function run_single_case(scan_case::HisoScanCase)
     for step in 1:N_STEPS
         u_val = step * Δu
 
-        uh, dh, H_prev, stress = ductile_increment(dh, plastic_states, history, mat, C_tensor,
-                                                    V_d, U_d, Ω, dΩ, cell_points_cache) do d, trial
-            solve_displacement(d, trial, mat, C_tensor, u_val, V_u, dΩ, Ω, uh, u_prev;
-                               cell_points_cache=cell_points_cache)
+        uh, dh, H_prev, stress = ductile_increment(dh, plastic_states, history, mat,
+                                                    V_d, U_d, buffers) do system
+            solve_displacement(system, mat, u_val, uh, u_prev)
         end
         F_y_kN = THICKNESS * conjugate_force(uh, stress, u_val, dΩ) / 1000
         d_max = maximum(get_free_dof_values(dh))
@@ -712,8 +561,7 @@ function run_single_case(scan_case::HisoScanCase)
         for (i, threshold) in enumerate(SNAPSHOT_DAMAGE_LEVELS)
             if !snapshot_done[i] && d_max >= threshold
                 tag = @sprintf("d%03d_step%04d", round(Int, 100 * threshold), step)
-                save_snapshot(tag, uh, dh, plastic_states, mat, H_prev, Ω,
-                              cell_points_cache, cell_coords, case_dir)
+                save_snapshot(step, tag, uh, dh, H_prev)
                 snapshot_done[i] = true
             end
         end
@@ -743,8 +591,7 @@ function run_single_case(scan_case::HisoScanCase)
     end
 
     plot_force_displacement_single(disp_history, force_history, case_dir, scan_case)
-    save_snapshot("final", uh, dh, plastic_states, mat, H_prev, Ω,
-                  cell_points_cache, cell_coords, case_dir)
+    save_snapshot(length(disp_history), "final", uh, dh, H_prev)
 
     runtime_s = time() - run_t0
 
