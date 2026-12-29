@@ -554,16 +554,22 @@ function plot_mesh(mesh_file::String, out_file::String)
              foreground_color_axis=:black, foreground_color_border=:black,
              foreground_color_guide=:black)
 
-    for i in 1:(length(quad_nodes) ÷ 4)
-        ids = quad_nodes[4*(i-1)+1:4*i]
-        pts = [node_map[Int(id)] for id in ids]
-        plot!(p, Shape(first.(pts), last.(pts)), fillcolor=:white, linecolor=:gray55, linewidth=0.35)
-    end
-
-    for i in 1:(length(tri_nodes) ÷ 3)
-        ids = tri_nodes[3*(i-1)+1:3*i]
-        pts = [node_map[Int(id)] for id in ids]
-        plot!(p, Shape(first.(pts), last.(pts)), fillcolor=:white, linecolor=:gray55, linewidth=0.25)
+    # Separate closed outlines with NaN so each element type needs only one plot series.
+    for (nodes, corners, width) in ((quad_nodes, 4, 0.35), (tri_nodes, 3, 0.25))
+        isempty(nodes) && continue
+        xs = Vector{Float64}(undef, (length(nodes) ÷ corners) * (corners + 2))
+        ys = similar(xs)
+        i = 1
+        for start in 1:corners:length(nodes)
+            for k in start:(start + corners - 1)
+                xs[i], ys[i] = node_map[Int(nodes[k])]
+                i += 1
+            end
+            xs[i], ys[i] = xs[i - corners], ys[i - corners]
+            xs[i + 1], ys[i + 1] = NaN, NaN
+            i += 2
+        end
+        plot!(p, xs, ys; seriestype=:path, linecolor=:gray55, linewidth=width, label=false)
     end
 
     savefig(p, out_file)

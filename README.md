@@ -10,8 +10,6 @@
 
 This repository accompanies [Zhang, Zhao and Tang (2026)](https://doi.org/10.1016/j.advengsoft.2026.104222). The eight plane-strain examples cover brittle fracture, ductile fracture, elastic fatigue and elastoplastic fatigue. Each script builds its geometry with Gmsh, solves the problem with Gridap and writes CSV histories and ParaView snapshots. Python is optional.
 
-> **Reproducibility.** This revision changes several boundary conditions, material updates, fatigue histories and reported quantities. The revised curves and lifetimes have not been validated against the published figures. The [earlier public source](https://github.com/FCMzp05/PhaseFieldFracture/tree/d3028daec952ddac4bf7176eb0c21b24da02ae3c) is available for comparison. Record the commit, Julia environment and inputs with each run.
-
 ## Run a benchmark
 
 Install Julia separately and make sure the `julia` executable is on `PATH`. [Project.toml](Project.toml) sets the Julia compatibility range to `1.12`. The Python environment in `environment.yml` does not install Julia. Check `julia --version` before running these commands. The public repository name is `PhaseFieldFracture`, without the `.jl` suffix printed in Appendix A.2.
