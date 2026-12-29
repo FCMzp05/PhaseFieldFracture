@@ -1,0 +1,73 @@
+# Reuse storage for a single mesh and constrained space. Never return a
+# displacement backed by a scratch vector: callers keep earlier load levels.
+function picard_buffers(states, C, λ, V, dΩ, Ω, points)
+    assembler = SparseMatrixAssembler(V, V)
+    strain = Vector{SymTensorValue{2,Float64,3}}(undef, length(states))
+    rhs = zeros(num_free_dofs(V))
+    (; V, C, λ, Ω, dΩ, assembler, points, d=zeros(length(states)), strain,
+       eigenstress=similar(strain), rhs, change=similar(rhs),
+       work=copy_plastic_state.(states), start=copy_plastic_state.(states))
+end
+
+# Fatigue rebuilds the operator once per cycle, fracture at every replay.
+function picard_system(damage, buffers)
+    (; V, C, Ω, dΩ, assembler, points, d, eigenstress) = buffers
+    weight = (x -> (1 - x)^2 + η_stab) ∘ damage
+    stiffness(u, v) = ∫(weight * (C ⊙ ε(u)) ⊙ ε(v)) * dΩ
+    factors = lu(assemble_matrix(stiffness, assembler, V, V))
+    plastic_load(v) = ∫(weight * CellField(eigenstress, Ω) ⊙ ε(v)) * dΩ
+
+    # The material models use the first quadrature point of each cell.
+    values = evaluate(damage, points)
+    cache = array_cache(values)
+    for i in eachindex(d)
+        d[i] = clamp(getindex!(cache, values, i)[1], 0.0, 1.0)
+    end
+    (; buffers..., stiffness, factors, plastic_load)
+end
+
+@inline function plastic_eigenstress(C, λ, state)
+    a = λ * state.εp33
+    return (C ⊙ state.εp) + SymTensorValue{2,Float64}(a, 0.0, a)
+end
+
+function restore_states!(dest, src)
+    for i in eachindex(dest, src)
+        copy_plastic_state!(dest[i], src[i])
+    end
+end
+
+# zero(U) includes the current prescribed values. Only the free stiffness
+# is shared across substeps, so recompute -K_fc*u_c for every new load.
+function displacement_rhs(system, U)
+    lift = zero(U)
+    load = assemble_vector(v -> system.stiffness(lift, v), system.assembler, system.V)
+    load .*= -1
+end
+
+function picard_substep!(update!, system, U, load, uh, tol, failure)
+    (; V, C, λ, assembler, factors, plastic_load, points, d, strain,
+       eigenstress, rhs, change, work, start) = system
+    restore_states!(start, work)
+    for picard in 1:1000
+        for i in eachindex(work)
+            eigenstress[i] = plastic_eigenstress(C, λ, work[i])
+        end
+        Gridap.FESpaces.assemble_vector!(plastic_load, rhs, assembler, V)
+        rhs .+= load
+        # A fresh solution owns its DOFs, including when saved as the cycle peak.
+        u = factors \ rhs
+        change .= u .- get_free_dof_values(uh)
+        uh = FEFunction(U, u)
+
+        strains = evaluate(ε(uh), points)
+        cache = array_cache(strains)
+        for i in eachindex(work)
+            strain[i] = getindex!(cache, strains, i)[1]
+            copy_plastic_state!(work[i], start[i])
+            update!(strain[i], work[i], d[i])
+        end
+        norm(change) / (norm(u) + 1e-10) < tol && return uh
+    end
+    error(failure)
+end

@@ -216,6 +216,14 @@ function copy_plastic_state(ps::PlasticStateData)
     return PlasticStateData(ps.εp, ps.εp33, ps.εp_eq)
 end
 
+function copy_plastic_state!(dest, src)
+    dest.εp = src.εp
+    dest.εp33 = src.εp33
+    dest.εp_eq = src.εp_eq
+end
+
+include(joinpath(@__DIR__, "..", "_plastic_picard.jl"))
+
 function yield_stress(εp_eq::Float64)
     return mat.σy0 * (1 + (mat.E / mat.σy0) * εp_eq)^mat.n
 end
@@ -405,12 +413,14 @@ function update_cycle_plastic_increment!(
     end
 end
 
-function compute_tip_metrics_incremental(
+function compute_tip_metrics(
     uh_field, plastic_states::Vector{PlasticStateData}, Δψp_last_array::Vector{Float64},
     cell_centers, x_tip::Float64, cell_points_cache, n_cells::Int
 )
     ε_at_qp = evaluate(ε(uh_field), cell_points_cache)
+    cache = array_cache(ε_at_qp)
     ψe_sum = 0.0
+    ψp_sum = 0.0
     Δψp_sum = 0.0
     n_tip = 0
     y_crack = H / 2.0
@@ -422,47 +432,18 @@ function compute_tip_metrics_incremental(
         !in_tip_zone && continue
         n_tip += 1
         ψe_cell = 0.0
-        for q in 1:length(ε_at_qp[i])
-            ψe_cell = max(ψe_cell, tensile_elastic_strain_energy(ε_at_qp[i][q], plastic_states[i]))
-        end
-        ψe_sum += ψe_cell
-        Δψp_sum += Δψp_last_array[i]
-    end
-    n_tip == 0 && return (0.0, 0.0, 1.0, 0)
-    ψe_tip_mean = ψe_sum / n_tip
-    Δψp_tip_mean = Δψp_sum / n_tip
-    χe = ψe_tip_mean / (ψe_tip_mean + Δψp_tip_mean + 1e-12)
-    return (ψe_tip_mean, Δψp_tip_mean, χe, n_tip)
-end
-
-function compute_tip_metrics_cumulative(
-    uh_field, plastic_states::Vector{PlasticStateData},
-    cell_centers, x_tip::Float64, cell_points_cache, n_cells::Int
-)
-    ε_at_qp = evaluate(ε(uh_field), cell_points_cache)
-    ψe_sum = 0.0
-    ψp_sum = 0.0
-    n_tip = 0
-    y_crack = H / 2.0
-    for i in 1:n_cells
-        cx, cy = cell_centers[i][1], cell_centers[i][2]
-        in_tip_zone = (cx >= x_tip - TIP_X_BACK) &&
-                      (cx <= x_tip + TIP_X_FRONT) &&
-                      (abs(cy - y_crack) <= TIP_Y_HALF)
-        !in_tip_zone && continue
-        n_tip += 1
-        ψe_cell = 0.0
-        for q in 1:length(ε_at_qp[i])
-            ψe_cell = max(ψe_cell, tensile_elastic_strain_energy(ε_at_qp[i][q], plastic_states[i]))
+        for strain in getindex!(cache, ε_at_qp, i)
+            ψe_cell = max(ψe_cell, tensile_elastic_strain_energy(strain, plastic_states[i]))
         end
         ψe_sum += ψe_cell
         ψp_sum += plastic_strain_energy(plastic_states[i].εp_eq)
+        Δψp_sum += Δψp_last_array[i]
     end
-    n_tip == 0 && return (0.0, 0.0, 1.0, 0)
-    ψe_tip_mean = ψe_sum / n_tip
-    ψp_tip_mean = ψp_sum / n_tip
-    χe = ψe_tip_mean / (ψe_tip_mean + ψp_tip_mean + 1e-12)
-    return (ψe_tip_mean, ψp_tip_mean, χe, n_tip)
+    n_tip == 0 && return (0.0, 0.0, 0.0, 1.0, 1.0, 0)
+    ψe = ψe_sum / n_tip
+    Δψp = Δψp_sum / n_tip
+    ψp = ψp_sum / n_tip
+    return (ψe, Δψp, ψp, ψe / (ψe + Δψp + 1e-12), ψe / (ψe + ψp + 1e-12), n_tip)
 end
 
 function compute_alpha_bar_ahead_metrics(ᾱ_array::Vector{Float64}, cell_centers, x_tip::Float64)
@@ -532,12 +513,8 @@ function linear_fit_slope(x::Vector{Float64}, y::Vector{Float64})
     return sum((x[i] - x̄) * (y[i] - ȳ) for i in eachindex(x)) / denom
 end
 
-function project_to_fe_space(q, V_proj, dΩ)
-    a(u, v) = ∫(u * v) * dΩ
-    b(v) = ∫(v * q) * dΩ
-    op = AffineFEOperator(a, b, V_proj, V_proj)
-    return solve(op)
-end
+include(joinpath(@__DIR__, "..", "_l2_projection.jl"))
+include(joinpath(@__DIR__, "..", "_step_vtu.jl"))
 
 function create_mesh()
     println("\nGenerating the pre-cracked SENT mesh...")
@@ -655,76 +632,19 @@ function plot_cell_scalar_png(cell_coords, cell_values::Vector{Float64};
     closeall()
 end
 
-function compute_stress!(uh, sh, plastic_states, Ω, cell_points, update_state)
-    εh = ε(uh)
-    ε_at_qp = evaluate(εh, cell_points)
-    s_at_qp = evaluate(sh, cell_points)
-
-    n_cells = num_cells(Ω)
-    σ_values = Vector{SymTensorValue{2,Float64,3}}(undef, n_cells)
-
-    for i in 1:n_cells
-        ε_cell = ε_at_qp[i][1]
-        s_cell = clamp(s_at_qp[i][1], 0.0, 1.0)
-        σ_values[i] = return_mapping!(ε_cell, plastic_states[i], s_cell,
-                                      update_state=update_state)
-    end
-
-    return σ_values
-end
-
-function solve_displacement(sh, plastic_states, u_val, V_u, dΩ, Ω,
-                           uh_prev, u_prev, cell_points)
-    g_s(s) = (1 - s)^2 + η_stab
-    n_cells = num_cells(Ω)
-    plastic_work = [copy_plastic_state(ps) for ps in plastic_states]
-
+function solve_displacement(system, plastic_states, u_val, uh_prev, u_prev)
+    restore_states!(system.work, plastic_states)
     Δu = u_val - u_prev
     n_substeps = max(1, ceil(Int, abs(Δu) / (u_max / 10)))
     uh = uh_prev
-
     for substep in 1:n_substeps
         applied = u_prev + Δu * substep / n_substeps
-        U_u = TrialFESpace(V_u, [x -> VectorValue(0.0,0.0), x -> VectorValue(0.0,applied)])
-        plastic_start = [copy_plastic_state(ps) for ps in plastic_work]
-
-        for picard in 1:1000
-            u_old = copy(get_free_dof_values(uh))
-
-            σp_vals = Vector{SymTensorValue{2,Float64,3}}(undef, n_cells)
-            for i in 1:n_cells
-                σp_in = C_tensor ⊙ plastic_work[i].εp
-                add = mat.λ * plastic_work[i].εp33
-                σp_vals[i] = σp_in + SymTensorValue{2,Float64}(add, 0.0, add)
-            end
-            σp_field = CellField(σp_vals, Ω)
-
-            a(u, v) = ∫((g_s ∘ sh) * (C_tensor ⊙ ε(u)) ⊙ ε(v)) * dΩ
-            l(v) = ∫((g_s ∘ sh) * σp_field ⊙ ε(v)) * dΩ
-
-            op = AffineFEOperator(a, l, U_u, V_u)
-            uh = solve(op)
-
-            for i in 1:n_cells
-                plastic_work[i].εp = plastic_start[i].εp
-                plastic_work[i].εp33 = plastic_start[i].εp33
-                plastic_work[i].εp_eq = plastic_start[i].εp_eq
-            end
-            compute_stress!(uh, sh, plastic_work, Ω, cell_points, true)
-
-            u_change = norm(get_free_dof_values(uh) - u_old) /
-                      (norm(get_free_dof_values(uh)) + 1e-10)
-            u_change < 1e-4 && break
-            picard == 1000 && error("Plastic equilibrium failed at displacement $applied")
-        end
+        U_u = TrialFESpace(system.V, [x -> VectorValue(0.0,0.0), x -> VectorValue(0.0,applied)])
+        load = displacement_rhs(system, U_u)
+        uh = picard_substep!(return_mapping!, system, U_u, load, uh, 1e-4,
+                             "Plastic equilibrium failed at displacement $applied")
     end
-
-    for i in 1:n_cells
-        plastic_states[i].εp = plastic_work[i].εp
-        plastic_states[i].εp33 = plastic_work[i].εp33
-        plastic_states[i].εp_eq = plastic_work[i].εp_eq
-    end
-
+    restore_states!(plastic_states, system.work)
     return uh
 end
 
@@ -793,8 +713,7 @@ function run_simulation()
     V_s = TestFESpace(model, reffe_s, conformity=:H1)
     U_s = TrialFESpace(V_s)
 
-    reffe_L2 = ReferenceFE(lagrangian, Float64, order)
-    V_L2 = FESpace(model, reffe_L2, conformity=:L2)
+    project = l2_projector(model, dΩ, order)
 
     quad_cache = CellQuadrature(Ω, 2)
     cell_points_cache = get_cell_points(quad_cache)
@@ -803,6 +722,7 @@ function run_simulation()
     println("\nElements: $(n_cells)")
 
     plastic_states = [PlasticStateData() for _ in 1:n_cells]
+    buffers = picard_buffers(plastic_states, C_tensor, mat.λ, V_u, dΩ, Ω, cell_points_cache)
     H_prev = CellState(0.0,dΩ)
     history = fatigue_state(dΩ)
     graph = crack_graph(Ω,V_s)
@@ -860,6 +780,10 @@ function run_simulation()
     cell_centers = [sum(cell_coords[i]) / length(cell_coords[i]) for i in 1:n_cells]
     ψ_elastic = zeros(n_cells)
     ψ_total = zeros(n_cells)
+    peak_states = copy_plastic_state.(plastic_states)
+    εp_eq_before_cycle = zeros(n_cells)
+    stress_end = zeros(n_cells)
+    d_all = zeros(n_cells)
     plot_max_epspeq = 1e-8
     plot_max_psip = 1e-8
     plot_max_sigmaeq = 1e-8
@@ -873,52 +797,40 @@ function run_simulation()
         end
 
         uh_peak = uh
-        peak_states = copy_plastic_state.(plastic_states)
-        εp_eq_before_cycle = [ps.εp_eq for ps in plastic_states]
+        for i in eachindex(plastic_states)
+            εp_eq_before_cycle[i] = plastic_states[i].εp_eq
+        end
         loaded_damage = sh
+        system = picard_system(loaded_damage, buffers)
+        g = phase_field_degradation ∘ loaded_damage
         for j in 0:length(levels)
             u_val = j == 0 ? last(levels) : levels[j]
-            uh = solve_displacement(loaded_damage,plastic_states,u_val,V_u,dΩ,Ω,uh,u_prev,cell_points_cache)
+            uh = solve_displacement(system,plastic_states,u_val,uh,u_prev)
             u_prev = u_val
             if j == length(levels) ÷ 2
                 uh_peak = uh
-                peak_states = copy_plastic_state.(plastic_states)
+                restore_states!(peak_states, plastic_states)
             end
-            strains = evaluate(ε(uh),cell_points_cache)
             for i in 1:n_cells
                 ps = plastic_states[i]
-                ψ_elastic[i] = tensile_elastic_strain_energy(strains[i][1],ps)
+                ψ_elastic[i] = tensile_elastic_strain_energy(system.strain[i],ps)
                 ψ_total[i] = ψ_elastic[i] + η_plastic * plastic_strain_energy(ps.εp_eq)
             end
             drive = CellField(ψ_total,Ω)
             update_state!((old,value)->(true,max(old,value)),H_prev,drive)
-            g = (d -> (1-d)^2 + η_stab) ∘ loaded_damage
             observe_fatigue!(history,g*drive;preload=j==0)
         end
         commit_cycle!(history,1,αT)
-        H_field = project_to_fe_space(H_prev,V_L2,dΩ)
-        f_field = project_to_fe_space(history.factor,V_L2,dΩ)
+        H_field = project(H_prev)
+        f_field = project(history.factor)
         # Keep the damage used for equilibrium alongside the end-of-cycle update.
         sh = solve_phase_field(loaded_damage,H_field,f_field,V_s,U_s,dΩ)
         α_values = evaluate(history.accumulated,history.points)
         ᾱ_accumulated = [mean(values) for values in α_values]
-        f_values = [mean(values) for values in evaluate(history.factor,history.points)]
 
-        max_εp_eq = maximum([ps.εp_eq for ps in plastic_states])
+        max_εp_eq = maximum(ps.εp_eq for ps in plastic_states)
         max_s = maximum(get_free_dof_values(sh))
         max_ᾱ = maximum(maximum,α_values)
-
-        εh_end = ε(uh)
-        ε_at_qp_end = evaluate(εh_end, cell_points_cache)
-        max_σ_eq = 0.0
-        stress_end = zeros(n_cells)
-        for i in 1:n_cells
-            ε_cell = ε_at_qp_end[i][1]
-            σ11, σ22, σ33, σ12 = elastic_stress_components_plane_strain(ε_cell, plastic_states[i])
-            σ_eq, _, _, _, _ = von_mises_eq_3d(σ11, σ22, σ33, σ12)
-            stress_end[i] = σ_eq
-            max_σ_eq = max(max_σ_eq, σ_eq)
-        end
 
         tip,_ = connected_front(graph,get_free_dof_values(sh),root,0.5)
         a_current = tip[1]
@@ -940,14 +852,17 @@ function run_simulation()
             for i in 1:n_cells
         ]
 
-        ψp_vals_now = [plastic_strain_energy(plastic_states[i].εp_eq) for i in 1:n_cells]
+        ψp_vals_now = ψp_state_prev_array
         α_all  = ᾱ_accumulated
         ψp_all = ψp_vals_now
-        ψe_all = copy(ψ_elastic)
+        ψe_all = ψ_elastic
 
         s_at_qp_now = evaluate(sh, cell_points_cache)
-        d_all = [sum(clamp(v, 0.0, 1.0) for v in s_at_qp_now[i]) / max(length(s_at_qp_now[i]), 1)
-                 for i in 1:n_cells]
+        damage_cache = array_cache(s_at_qp_now)
+        for i in eachindex(d_all)
+            values = getindex!(damage_cache, s_at_qp_now, i)
+            d_all[i] = sum(clamp(v, 0.0, 1.0) for v in values) / max(length(values), 1)
+        end
 
         α_tip  = α_all[tip_mask]
         ψp_tip = ψp_all[tip_mask]
@@ -983,17 +898,11 @@ function run_simulation()
         Δᾱ_per_cycle_proxy = Δᾱ_block
         Δa_block = Δa - prev_crack_length
         Δa_per_cycle_proxy = Δa_block
-        ψe_tip_peak_mean, Δψp_tip_mean, χe_peak, n_tip = compute_tip_metrics_incremental(
+        ψe_tip_peak_mean, Δψp_tip_mean, ψp_tip_mean, χe_peak, χe_peak_cum, n_tip = compute_tip_metrics(
             uh_peak, peak_states, Δψp_last_array, cell_centers, a_current, cell_points_cache, n_cells
         )
-        ψe_tip_unload_mean, _, χe_unload, _ = compute_tip_metrics_incremental(
+        ψe_tip_unload_mean, _, _, χe_unload, χe_unload_cum, _ = compute_tip_metrics(
             uh, plastic_states, Δψp_last_array, cell_centers, a_current, cell_points_cache, n_cells
-        )
-        _, ψp_tip_mean, χe_peak_cum, _ = compute_tip_metrics_cumulative(
-            uh_peak, peak_states, cell_centers, a_current, cell_points_cache, n_cells
-        )
-        _, _, χe_unload_cum, _ = compute_tip_metrics_cumulative(
-            uh, plastic_states, cell_centers, a_current, cell_points_cache, n_cells
         )
         ψe_peak_unload_ratio = ψe_tip_peak_mean / max(ψe_tip_unload_mean, 1e-12)
         ᾱ_tip_ahead_mean, ᾱ_tip_ahead_max, n_ahead_alpha_cells = compute_alpha_bar_ahead_metrics(
@@ -1033,12 +942,24 @@ function run_simulation()
         prev_alpha_bar_max = max_ᾱ
         prev_crack_length = Δa
 
-        while SAVE_PROGRESS_VTK && next_vtk_idx <= length(VTK_A_LEVELS) && Δa >= VTK_A_LEVELS[next_vtk_idx]
+        needs_png = ENABLE_PNG && (current_cycle % SAVE_PNG_EVERY == 0)
+        finished = Δa >= 0.4 || current_cycle == N_CYCLES
+        needs_vtk = current_cycle == 1 || current_cycle % 10 == 0 || finished
+
+        progress = SAVE_PROGRESS_VTK && next_vtk_idx <= length(VTK_A_LEVELS) && Δa >= VTK_A_LEVELS[next_vtk_idx]
+        if needs_vtk || progress
+            f_values = [mean(values) for values in evaluate(history.factor,history.points)]
+        end
+        if needs_png || needs_vtk || progress || current_cycle <= 5
+            for i in eachindex(plastic_states)
+                σ = elastic_stress_components_plane_strain(buffers.strain[i], plastic_states[i])
+                stress_end[i] = first(von_mises_eq_3d(σ...))
+            end
+        end
+        if progress
             cycle_str = lpad(current_cycle, 6, '0')
-            εp_eq_vals_vtk = [ps.εp_eq for ps in plastic_states]
-            αbar_field_vtk = CellField(ᾱ_accumulated, Ω)
-            εp_eq_field_vtk = CellField(εp_eq_vals_vtk, Ω)
-            writevtk(Ω, joinpath(OUTPUT_DIR, "result_a$(round(Int,1000*VTK_A_LEVELS[next_vtk_idx]))_N$(cycle_str)"),
+            snapshot = step_vtu() do base
+                writevtk(Ω, base,
                      cellfields=[
                          "d"=>sh,
                          "u"=>uh, "d_at_load"=>loaded_damage,
@@ -1047,23 +968,25 @@ function run_simulation()
                          "sigmaeq"=>CellField(stress_end,Ω),
                          "falpha"=>CellField(f_values,Ω),
                          "psip"=>CellField(ψp_vals_now,Ω),
-                         "epspeq"=>εp_eq_field_vtk,
-                         "alpha_bar"=>αbar_field_vtk,
+                         "epspeq"=>CellField([ps.εp_eq for ps in plastic_states],Ω),
+                         "alpha_bar"=>CellField(ᾱ_accumulated,Ω),
                          "history"=>H_field
                      ],
                      nsubcells=4)
-            next_vtk_idx += 1
+            end
+            while next_vtk_idx <= length(VTK_A_LEVELS) && Δa >= VTK_A_LEVELS[next_vtk_idx]
+                label = round(Int,1000*VTK_A_LEVELS[next_vtk_idx])
+                snapshot(current_cycle, joinpath(OUTPUT_DIR, "result_a$(label)_N$(cycle_str)"))
+                next_vtk_idx += 1
+            end
         end
 
         if current_cycle % 10 == 0 || current_cycle <= 5
+            max_σ_eq = maximum(stress_end)
             σy_current = yield_stress(max_εp_eq)
             @printf("  εp_eq=%.6f, σeq=%.1f, σy=%.1f, s=%.4f, ᾱ=%.2f, Δa=%.5fmm\n",
                     max_εp_eq, max_σ_eq, σy_current, max_s, max_ᾱ, Δa)
         end
-
-        needs_png = ENABLE_PNG && (current_cycle % SAVE_PNG_EVERY == 0)
-        finished = Δa >= 0.4 || current_cycle == N_CYCLES
-        needs_vtk = current_cycle == 1 || current_cycle % 10 == 0 || finished
 
         if needs_png || needs_vtk
             cycle_str = lpad(current_cycle, 6, '0')
