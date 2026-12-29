@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://doi.org/10.1016/j.advengsoft.2026.104222">Paper</a> |
-  <a href="https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.1/PhaseFieldFracture-v2.0.1.zip">Download</a> |
+  <a href="https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/PhaseFieldFracture-v2.0.0.zip">Download</a> |
   <a href="#quick-start">Quick Start</a> |
   <a href="#benchmarks">Benchmarks</a> |
   <a href="#citation">Citation</a>
@@ -12,15 +12,15 @@
 
 ## News 🎉
 
-> **29 Dec 2026**
+> **30 Dec 2026**
 >
-> [Version 2.0.1](https://github.com/FCMzp05/PhaseFieldFracture/releases/tag/v2.0.1) uses one file to install and open the workbench on each platform.
+> [Version 2.0.0](https://github.com/FCMzp05/PhaseFieldFracture/releases/tag/v2.0.0) is now available! Better visualization, faster solvers, and more robust fracture and fatigue simulations.
 
 https://github.com/user-attachments/assets/4e81a2df-aa5b-4fd9-9d43-6c5248382d15
 
 <p align="center">
   <em>Damage evolution and force–displacement response of a double-notched specimen under biaxial loading.</em><br>
-  <a href="https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.1/workbench-demo.mp4">Download MP4</a>
+  <a href="https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/workbench-demo.mp4">Download MP4</a>
 </p>
 
 ## Overview
@@ -31,7 +31,7 @@ PhaseFieldFracture uses Julia and Gridap to simulate crack initiation and growth
 
 ## Quick start
 
-Extract the [ZIP file](https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.1/PhaseFieldFracture-v2.0.1.zip) to a writable folder. Open `launch` and run the file for your platform.
+Extract the [ZIP file](https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/PhaseFieldFracture-v2.0.0.zip) to a writable folder. Open `launch` and run the file for your platform.
 
 | Platform | Launcher |
 | :-- | :-- |
