@@ -642,6 +642,70 @@ function write_paraview_vtk(trian, filebase; cellfields)
     writevtk(trian, filebase; nsubcells=1, cellfields=cellfields)
 end
 
+const PREVIEW_PROCESS = Ref{Union{Nothing,Base.Process}}(nothing)
+const PREVIEW_FALLBACK = Ref(false)
+struct PreviewCancelled <: Exception end
+
+function stop_preview_process!(proc; force=false)
+    if !force && process_running(proc)
+        close(proc.in)
+        timedwait(() -> process_exited(proc), 1.0; pollint=0.02)
+    end
+    if process_running(proc)
+        kill(proc, Base.SIGKILL)
+    end
+    wait(proc)
+    close(proc)
+end
+
+function close_preview_session!(; force=false)
+    proc = PREVIEW_PROCESS[]
+    PREVIEW_PROCESS[] = nothing
+    isnothing(proc) || stop_preview_process!(proc; force=force)
+end
+
+function wait_preview(ready)
+    status = timedwait(() -> ready() || maybe_stopped(), 120.0; pollint=0.025)
+    maybe_stopped() && throw(PreviewCancelled())
+    status == :timed_out && error("Timed out waiting for the preview renderer")
+end
+
+function run_preview_command(args::Vector{String})
+    maybe_stopped() && throw(PreviewCancelled())
+    if !PREVIEW_FALLBACK[]
+        reply = try
+            if isnothing(PREVIEW_PROCESS[])
+                PREVIEW_PROCESS[] = open(Cmd([args[1], args[2], "--serve"]), "r+")
+            end
+            proc = PREVIEW_PROCESS[]
+            request = @async begin
+                println(proc, JSON.json(args[3:end]))
+                flush(proc)
+                readline(proc)
+            end
+            wait_preview(() -> istaskdone(request))
+            fetch(request)
+        catch err
+            close_preview_session!(force=true)
+            (err isa PreviewCancelled || err isa InterruptException) && rethrow()
+            ""
+        end
+        reply == "OK" && return
+        startswith(reply, "ERROR ") && error("Preview renderer: " * reply[7:end])
+        close_preview_session!(force=true)
+        PREVIEW_FALLBACK[] = true
+        emit_info("Preview worker unavailable. Using the single-frame command.")
+    end
+    proc = run(Cmd(args); wait=false)
+    try
+        wait_preview(() -> process_exited(proc))
+        success(proc) || error("Preview command failed with exit code $(proc.exitcode)")
+    finally
+        process_running(proc) && kill(proc, Base.SIGKILL)
+        wait(proc)
+    end
+end
+
 function render_live_previews(
     vtu_path::String;
     damage_output::Union{Nothing,String}=nothing,
@@ -661,16 +725,23 @@ function render_live_previews(
         "--poisson-ratio",
         string(params.nu),
     ]
-    if damage_output !== nothing
-        append!(args, ["--damage-output", damage_output])
+    # Publish all requested files only after the renderer has finished reading the temporary VTU.
+    mktempdir(dirname(vtu_path)) do staging
+        targets = Pair{String,String}[]
+        for (name, path) in (("damage", damage_output), ("displacement", displacement_output),
+                             ("von-mises", von_mises_output))
+            isnothing(path) && continue
+            staged = joinpath(staging, name * ".png")
+            push!(targets, staged => path)
+            append!(args, ["--$(name)-output", staged])
+        end
+        run_preview_command(args)
+        all(pair -> isfile(first(pair)) && filesize(first(pair)) > 0, targets) ||
+            error("The preview renderer did not produce all requested images")
+        for (staged, path) in targets
+            Base.Filesystem.rename(staged, path)
+        end
     end
-    if displacement_output !== nothing
-        append!(args, ["--displacement-output", displacement_output])
-    end
-    if von_mises_output !== nothing
-        append!(args, ["--von-mises-output", von_mises_output])
-    end
-    run(Cmd(args))
 end
 
 function write_live_previews(
@@ -1070,7 +1141,16 @@ function main()
     if config.run_mode == "mesh"
         run_mesh_stage(config.params)
     elseif config.run_mode == "compute"
-        run_compute_stage(config.params, config.mesh_file, config.python_executable, config.split)
+        PREVIEW_FALLBACK[] = false
+        try
+            run_compute_stage(config.params, config.mesh_file, config.python_executable, config.split)
+        catch err
+            err isa PreviewCancelled || rethrow()
+            emit_info("Stopped by user")
+            emit_line("DONE")
+        finally
+            close_preview_session!()
+        end
     else
         error("Unsupported run_mode: " * config.run_mode)
     end

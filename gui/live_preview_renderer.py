@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import json
 import sys
 from pathlib import Path
 
 import matplotlib as mpl
 
 mpl.use("Agg")
-import matplotlib.pyplot as plt
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 import meshio
 import numpy as np
 
@@ -22,7 +25,7 @@ from visual.gui_case_exporters import (
     _merged_boundary_loops,
     _scalar_field,
     _triangulation,
-    _vector_field,
+    _protocol_displacement,
 )
 
 
@@ -51,20 +54,19 @@ def _field_payload(
 ):
     if field == "damage":
         values = _scalar_field(mesh, "d")
-        return values, plt.get_cmap("turbo"), mpl.colors.Normalize(0.0, 1.0), r"$d$"
+        return values, mpl.colormaps.get_cmap("turbo"), mpl.colors.Normalize(0.0, 1.0), r"$d$"
     if field == "displacement":
-        values = np.linalg.norm(_vector_field(mesh, "uh"), axis=1)
+        values = np.linalg.norm(_protocol_displacement(mesh), axis=1)
         finite_values = values[np.isfinite(values)]
         vmax = float(np.max(finite_values)) if finite_values.size else 1.0e-12
-        return values, plt.get_cmap("viridis"), mpl.colors.Normalize(0.0, max(vmax, 1.0e-12)), "mm"
+        return values, mpl.colormaps.get_cmap("viridis"), mpl.colors.Normalize(0.0, max(vmax, 1.0e-12)), "mm"
     if field == "von_mises":
         points = np.asarray(geometry["points"], dtype=float)
         cells = np.asarray(geometry["cells"], dtype=int)
-        displacement = _vector_field(mesh, "uh")
-        values = _compute_protocol_von_mises(points, cells, displacement, mesh, young_modulus, poisson_ratio)
+        values = _compute_protocol_von_mises(points, cells, None, mesh, young_modulus, poisson_ratio)
         finite_values = values[np.isfinite(values)]
         vmax = float(np.percentile(finite_values, 98.0)) if finite_values.size else 1.0e-12
-        return values, plt.get_cmap("plasma"), mpl.colors.Normalize(0.0, max(vmax, 1.0e-12)), "MPa"
+        return values, mpl.colormaps.get_cmap("plasma"), mpl.colors.Normalize(0.0, max(vmax, 1.0e-12)), "MPa"
     raise ValueError(f"Unsupported field: {field}")
 
 
@@ -79,7 +81,8 @@ def _render_preview(
     values, cmap, norm, colorbar_title = _field_payload(mesh, field, young_modulus, poisson_ratio, geometry)
     triangulation = geometry["triangulation"]
 
-    figure = plt.figure(figsize=(7.6, 5.8), dpi=200)
+    figure = Figure(figsize=(7.6, 5.8), dpi=200)
+    FigureCanvasAgg(figure)
     figure.patch.set_facecolor("white")
     axis = figure.add_axes([0.055, 0.08, 0.79, 0.84])
     axis.set_facecolor("white")
@@ -109,7 +112,7 @@ def _render_preview(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output_path, bbox_inches="tight", facecolor="white")
-    plt.close(figure)
+    figure.clear()
 
 
 def render_previews(
@@ -130,7 +133,7 @@ def render_preview(input_path: Path, field: str, output_path: Path, young_modulu
     render_previews(input_path, {field: output_path}, young_modulus, poisson_ratio)
 
 
-def main() -> None:
+def _render_command(argv) -> None:
     parser = argparse.ArgumentParser(description="Render GUI live preview PNG from VTU data.")
     parser.add_argument("--input", required=True, type=Path)
     parser.add_argument("--field", choices=("damage", "displacement", "von_mises"))
@@ -140,7 +143,7 @@ def main() -> None:
     parser.add_argument("--von-mises-output", type=Path)
     parser.add_argument("--young-modulus", type=float, default=210000.0)
     parser.add_argument("--poisson-ratio", type=float, default=0.3)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     outputs: dict[str, Path] = {}
     if args.damage_output is not None:
@@ -155,6 +158,28 @@ def main() -> None:
         outputs[args.field] = args.output
 
     render_previews(args.input, outputs, args.young_modulus, args.poisson_ratio)
+
+
+def _serve(requests, replies):
+    # Stdout is reserved for one acknowledgement per complete, synchronous request.
+    for line in requests:
+        try:
+            args = json.loads(line)
+            if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+                raise ValueError("Expected a list of preview arguments")
+            with contextlib.redirect_stdout(sys.stderr):
+                _render_command(args)
+        except (Exception, SystemExit) as exc:
+            print("ERROR " + json.dumps(str(exc)), file=replies, flush=True)
+        else:
+            print("OK", file=replies, flush=True)
+
+
+def main() -> None:
+    if sys.argv[1:] == ["--serve"]:
+        _serve(sys.stdin.buffer, sys.stdout)
+    else:
+        _render_command(sys.argv[1:])
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 import re
+import threading
 from collections import OrderedDict, defaultdict
 from pathlib import Path
 
@@ -37,7 +38,9 @@ PANEL_BORDER_COLOR = "black"
 CURVE_COLORS = ("#1f4f82", "#b4473c", "#2d7d6e", "#ad7a1f", "#7a5c97")
 FILE_CACHE_LIMIT = 64
 
-_MESH_CACHE: OrderedDict[tuple[str, int, int], meshio.Mesh] = OrderedDict()
+MESH_CACHE_BYTES = 96 * 1024 * 1024
+_CACHE_LOCK = threading.RLock()
+_MESH_CACHE: OrderedDict[tuple, tuple[meshio.Mesh, int]] = OrderedDict()
 _CSV_DICT_ROWS_CACHE: OrderedDict[tuple[str, int, int], list[dict[str, str]]] = OrderedDict()
 _CSV_TABLE_CACHE: OrderedDict[tuple[str, int, int], list[list[str]]] = OrderedDict()
 
@@ -48,18 +51,19 @@ def _file_cache_key(path: Path) -> tuple[str, int, int]:
 
 
 def _cache_lookup(cache: OrderedDict, key):
-    value = cache.get(key)
-    if value is None:
-        return None
-    cache.move_to_end(key)
-    return value
+    with _CACHE_LOCK:
+        value = cache.get(key)
+        if value is not None:
+            cache.move_to_end(key)
+        return value
 
 
 def _cache_store(cache: OrderedDict, key, value):
-    cache[key] = value
-    cache.move_to_end(key)
-    while len(cache) > FILE_CACHE_LIMIT:
-        cache.popitem(last=False)
+    with _CACHE_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > FILE_CACHE_LIMIT:
+            cache.popitem(last=False)
     return value
 
 
@@ -135,16 +139,39 @@ def read_csv_table_cached(csv_path: Path) -> list[list[str]]:
     return _cache_store(_CSV_TABLE_CACHE, cache_key, rows)
 
 
+def _mesh_bytes(mesh):
+    def size(data):
+        if isinstance(data, np.ndarray):
+            return data.nbytes
+        if isinstance(data, dict):
+            return sum(size(value) for value in data.values())
+        if isinstance(data, (list, tuple)):
+            return sum(size(value) for value in data)
+        if isinstance(data, meshio.CellBlock):
+            return data.data.nbytes
+        return 0
+
+    return size(vars(mesh))
+
+
 def read_mesh_cached(mesh_path: Path) -> meshio.Mesh:
-    cache_key = _file_cache_key(mesh_path)
-    cached_mesh = _cache_lookup(_MESH_CACHE, cache_key)
-    if cached_mesh is not None:
-        return cached_mesh
+    stat = mesh_path.stat()
+    key = (mesh_path.resolve(), stat.st_mtime_ns, stat.st_size, stat.st_dev, stat.st_ino)
+    cached = _cache_lookup(_MESH_CACHE, key)
+    if cached is not None:
+        return cached[0]
     try:
         mesh = meshio.read(mesh_path)
     except SystemExit as exc:
         raise ValueError(f"Cannot read {mesh_path.name}") from exc
-    return _cache_store(_MESH_CACHE, cache_key, mesh)
+    cost = _mesh_bytes(mesh)
+    if 0 < cost <= MESH_CACHE_BYTES:
+        with _CACHE_LOCK:
+            _cache_store(_MESH_CACHE, key, (mesh, cost))
+            used = sum(item[1] for item in _MESH_CACHE.values())
+            while used > MESH_CACHE_BYTES:
+                used -= _MESH_CACHE.popitem(last=False)[1][1]
+    return mesh
 
 
 def _triangle_block(mesh: meshio.Mesh):
@@ -473,10 +500,15 @@ def _extract_int_from_name(path: Path, token: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _protocol_displacement(mesh):
+    key = "uh" if "uh" in mesh.point_data or "uh" in mesh.cell_data else "u"
+    return _vector_field(mesh, key, 2)
+
+
 def _compute_protocol_von_mises(
     points: np.ndarray,
     cells: np.ndarray,
-    displacement: np.ndarray,
+    displacement: np.ndarray | None,
     mesh: meshio.Mesh,
     young_modulus: float,
     poisson_ratio: float,
@@ -484,6 +516,8 @@ def _compute_protocol_von_mises(
     """Read effective stress or reconstruct it from legacy plane-strain displacements."""
     if "sigmaeq" in mesh.point_data or "sigmaeq" in mesh.cell_data:
         return _scalar_field(mesh, "sigmaeq")
+    if displacement is None:
+        displacement = _protocol_displacement(mesh)
     lam = young_modulus * poisson_ratio / ((1.0 + poisson_ratio) * (1.0 - 2.0 * poisson_ratio))
     shear = young_modulus / (2.0 * (1.0 + poisson_ratio))
 
@@ -850,7 +884,7 @@ def export_sent_panels(
         mesh = read_mesh_cached(path)
         points, cells, tri = _triangulation(mesh)
         damage = _scalar_field(mesh, "d")
-        displacement = _vector_field(mesh, "uh", 2)
+        displacement = _protocol_displacement(mesh)
         displacement_mag = np.linalg.norm(displacement, axis=1) * 1.0e3
         von_mises = _compute_protocol_von_mises(points, cells, displacement, mesh, young_modulus, poisson_ratio)
         displacement_um = float(np.nanmax(displacement[:, 1]) * 1.0e3)
@@ -916,7 +950,7 @@ def export_sens_panels(
         mesh = read_mesh_cached(path)
         points, cells, tri = _triangulation(mesh)
         damage = _scalar_field(mesh, "d")
-        displacement = _vector_field(mesh, "uh", 2)
+        displacement = _protocol_displacement(mesh)
         displacement_mag = np.linalg.norm(displacement, axis=1) * 1.0e3
         von_mises = _compute_protocol_von_mises(points, cells, displacement, mesh, young_modulus, poisson_ratio)
         displacement_um = float(np.nanmax(displacement[:, 0]) * 1.0e3)

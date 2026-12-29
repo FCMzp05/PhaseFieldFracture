@@ -647,22 +647,10 @@ function plot_cell_scalar_png(cell_coords, cell_values::Vector{Float64};
         legend=false
     )
 
-    n_cells_plot = length(cell_coords)
-    for i_cell in 1:n_cells_plot
-        verts = cell_coords[i_cell]
-        xs = [v[1] for v in verts]
-        ys = [v[2] for v in verts]
-        ξ = clamp((cell_values[i_cell] - vmin_use) / denom, 0.0, 1.0)
-        color = grad[ξ]
-
-        plot!(p, Shape(xs, ys),
-              fillcolor=color,
-              linecolor=:transparent,
-              linealpha=0.0,
-              linewidth=0.0,
-              label="")
-    end
-
+    xs, ys = mesh_outline_xy(cell_coords)
+    colors = [grad[clamp((cell_values[i] - vmin_use) / denom, 0.0, 1.0)] for i in eachindex(cell_coords)]
+    plot!(p, xs, ys; seriestype=:shape, fillcolor=colors,
+          linecolor=:transparent, linealpha=0.0, linewidth=0.0, label=false)
     savefig(p, out_file)
     closeall()
 end

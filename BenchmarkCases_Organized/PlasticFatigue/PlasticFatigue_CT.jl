@@ -517,12 +517,10 @@ function save_cell_scalar_png(cell_coords, vals::Vector{Float64};
              xlabel = "x (mm)", ylabel = "y (mm)", title = title_str,
              legend = false, grid = false, framestyle = :box)
     denom = max(vmax - vmin, 1e-12)
-    for i in eachindex(cell_coords)
-        xs = [v[1] for v in cell_coords[i]]
-        ys = [v[2] for v in cell_coords[i]]
-        ξ = clamp((vals[i] - vmin) / denom, 0.0, 1.0)
-        plot!(p, Shape(xs, ys), fillcolor = grad[ξ], linecolor = :transparent, linewidth = 0.0, label = "")
-    end
+    xs, ys = mesh_outline_xy(cell_coords)
+    colors = [grad[clamp((vals[i] - vmin) / denom, 0.0, 1.0)] for i in eachindex(cell_coords)]
+    plot!(p, xs, ys; seriestype=:shape, fillcolor=colors,
+          linecolor=:transparent, linewidth=0.0, label=false)
     heatmap!(p, [NaN NaN; NaN NaN], c = :jet, clims = clims, colorbar_title = cbar_title)
     savefig(p, output_file)
 end

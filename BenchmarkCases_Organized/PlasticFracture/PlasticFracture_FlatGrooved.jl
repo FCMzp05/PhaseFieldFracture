@@ -523,14 +523,13 @@ function plot_cell_scalar_png(cell_coords, cell_values::Vector{Float64};
              xlabel="x (mm)", ylabel="y (mm)", title=title, legend=false)
     grad = cgrad(cmap)
 
-    for i in eachindex(cell_coords)
-        verts = cell_coords[i]
-        xs = [v[1] for v in verts]
-        ys = [v[2] for v in verts]
+    xs, ys = mesh_outline_xy(cell_coords)
+    colors = map(eachindex(cell_coords)) do i
         val = isfinite(cell_values[i]) ? cell_values[i] : cmin
-        t = clamp((val - cmin) / (cmax - cmin), 0.0, 1.0)
-        plot!(p, Shape(xs, ys), fillcolor=grad[t], linecolor=:transparent, linewidth=0.0, label="")
+        grad[clamp((val - cmin) / (cmax - cmin), 0.0, 1.0)]
     end
+    plot!(p, xs, ys; seriestype=:shape, fillcolor=colors,
+          linecolor=:transparent, linewidth=0.0, label=false)
     savefig(p, out_file)
     closeall()
 end

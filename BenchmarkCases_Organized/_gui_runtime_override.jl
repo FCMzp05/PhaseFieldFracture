@@ -11,7 +11,7 @@ function mesh_progress(stage, details="")
     flush(stdout)
 end
 
-# A separate closed path per cell prevents stray edges between disconnected cells.
+# Each NaN-delimited polygon retains its cell index for Plots' per-shape fill colors.
 function mesh_outline_xy(cells)
     xs, ys = Float64[], Float64[]
     sizehint!(xs, 5 * length(cells))

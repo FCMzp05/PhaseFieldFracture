@@ -131,6 +131,8 @@ class GuiScanPostprocessTests(unittest.TestCase):
         view_names = [self.window.postprocess_view_combo.itemText(index) for index in range(self.window.postprocess_view_combo.count())]
         self.assertEqual(view_names, ["Mesh", "Damage", "Summary Table", "Comparison Curve", "Results Summary"])
 
+        self.window.tabs.setTabEnabled(self.window.post_tab_index, True)
+        self.window.tabs.setCurrentIndex(self.window.post_tab_index)
         self.window.postprocess_view_combo.setCurrentText("Summary Table")
         self.app.processEvents()
         self.assertEqual(self.window.postprocess_table.columnCount(), 7)

@@ -351,12 +351,10 @@ function save_damage_plot(Ω, sh, output_file::String; title_str::String)
     grad = cgrad(:jet)
     p = plot(aspect_ratio=:equal, size=(900,300), dpi=200, xlabel="x (mm)", ylabel="y (mm)",
              legend=false, grid=false, title=title_str, framestyle=:box)
-    for i in eachindex(cell_coords)
-        xs = [v[1] for v in cell_coords[i]]
-        ys = [v[2] for v in cell_coords[i]]
-        ξ = clamp(cell_vals[i], 0.0, 1.0)
-        plot!(p, Shape(xs, ys), fillcolor=grad[ξ], linecolor=:transparent, linewidth=0.0)
-    end
+    xs, ys = mesh_outline_xy(cell_coords)
+    colors = [grad[clamp(cell_vals[i], 0.0, 1.0)] for i in eachindex(cell_coords)]
+    plot!(p, xs, ys; seriestype=:shape, fillcolor=colors,
+          linecolor=:transparent, linewidth=0.0, label=false)
     heatmap!(p, [NaN NaN; NaN NaN], c=:jet, clims=(0,1), colorbar_title="d")
     savefig(p, output_file)
 end

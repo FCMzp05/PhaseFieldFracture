@@ -401,13 +401,10 @@ function save_damage_plot(cell_coords, d_vals::Vector{Float64}; title_str, out_f
              xlabel="x (mm)", ylabel="y (mm)", title=title_str,
              legend=false, colorbar=true, grid=false, framestyle=:box,
              xlims=(0.0, W), ylims=(0.0, H))
-    for i in eachindex(cell_coords)
-        xs = [v[1] for v in cell_coords[i]]
-        ys = [v[2] for v in cell_coords[i]]
-        ξ = clamp(d_vals[i], 0.0, 1.0)
-        plot!(p, Shape(xs, ys), fillcolor=grad[ξ],
-              linecolor=:transparent, linewidth=0.0, label="")
-    end
+    xs, ys = mesh_outline_xy(cell_coords)
+    colors = [grad[clamp(d_vals[i], 0.0, 1.0)] for i in eachindex(cell_coords)]
+    plot!(p, xs, ys; seriestype=:shape, fillcolor=colors,
+          linecolor=:transparent, linewidth=0.0, label=false)
     savefig(p, out_file)
     closeall()
 end
