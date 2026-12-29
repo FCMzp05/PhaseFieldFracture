@@ -1,28 +1,33 @@
-<h1 align="center">PhaseFieldFracture</h1>
+<h1 align="center">From Brittle Fracture to Elastoplastic Fatigue</h1>
 
-<p align="center"><strong>Phase-field fracture and fatigue in Julia</strong></p>
+<p align="center"><strong>An open-source phase-field framework in Julia</strong></p>
 
 <p align="center">
-  <a href="https://doi.org/10.1016/j.advengsoft.2026.104222">DOI</a> ·
-  <a href="https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/PhaseFieldFracture-v2.0.0.zip">Download</a> ·
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="https://doi.org/10.1016/j.advengsoft.2026.104222">Paper</a> |
+  <a href="https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/PhaseFieldFracture-v2.0.0.zip">Download</a> |
+  <a href="#quick-start">Quick Start</a> |
+  <a href="#benchmarks">Benchmarks</a> |
   <a href="#citation">Citation</a>
 </p>
 
-**News · [v2.0](https://github.com/FCMzp05/PhaseFieldFracture/releases/tag/v2.0.0) · 29 Dec 2026** &nbsp; We’ve simplified setup and updated the desktop workbench.
+## News 🎉
 
-[![Play the saved double-notch study in the desktop workbench](docs/assets/workbench-cover.png)](https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/workbench-demo.mp4)
+> **29 Dec 2026**
+>
+> [Version 2.0](https://github.com/FCMzp05/PhaseFieldFracture/releases/tag/v2.0.0) adds cross-platform installers and a redesigned workbench for comparing damage fields and force–displacement curves.
 
-[Watch the 15-second demo](https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/workbench-demo.mp4) of a saved double-notch study with 24 loading steps.
+https://github.com/user-attachments/assets/4e81a2df-aa5b-4fd9-9d43-6c5248382d15
+
+<p align="center">
+  <em>Damage evolution and force–displacement response of a double-notched specimen under biaxial loading.</em><br>
+  <a href="https://github.com/FCMzp05/PhaseFieldFracture/releases/download/v2.0.0/workbench-demo.mp4">Download MP4</a>
+</p>
 
 ## Overview
 
-PhaseFieldFracture uses Julia and Gridap to simulate crack initiation and growth under monotonic and cyclic loading. Explore eight benchmarks in the desktop workbench or run the Julia scripts directly.
+PhaseFieldFracture uses Julia and Gridap to simulate crack initiation and growth under monotonic and cyclic loading. Eight benchmarks cover brittle fracture, ductile fracture, elastic fatigue and elastoplastic fatigue.
 
 ![Geometry, mesh, damage field and force–displacement response for the double-notch specimen](docs/assets/workflow.svg)
-
-At a displacement ratio of 0.70, the first saved step gives a reaction of 6.19 kN at 0.0167 mm.
 
 ## Quick start
 
