@@ -8,18 +8,22 @@ The commands use the script paths in Appendix A.3 and the project environment in
 
 ## Gallery data
 
-The [gallery](../README.md#benchmarks) shows saved fields at the following displacements and cycle counts. All panels use the same damage scale and preserve the aspect ratio of each specimen.
+The [gallery](../README.md#benchmarks) preserves each specimen’s aspect ratio and uses a common damage scale from 0 to 1. The table describes the frames shown. The sections below give the default script settings.
 
-| Case | Saved state |
-| :-- | :-- |
-| SENT Tension | Spectral split, top displacement 0.008 mm |
-| SENS Shear | Spectral split, horizontal displacement 0.020 mm |
-| Double notch | Step 24, top displacement 0.40 mm, left-to-top ratio 0.70 |
-| Flat grooved | Step 12, top displacement 0.12 mm, H/E = 0.10 |
-| Three-point bending | Cycle 400 |
-| Offset notches | Aligned notches, cycle 180 |
-| CT Fatigue | Cycle 60,000 |
-| SENT Fatigue | Cycle 598 |
+| Case | Frame shown | Loading and mesh details |
+| :-- | :-- | :-- |
+| SENT Tension | Top displacement 0.008 mm | Spectral split |
+| SENS Shear | Horizontal displacement 0.020 mm | Spectral split |
+| Double notch | Step 24 | Top displacement 0.40 mm, left-to-top displacement ratio 0.70 |
+| Flat grooved | Step 95, top displacement 0.190 mm | H/E = 0.10, displacement increment 0.002 mm, preview mesh with `h_fine = 0.25` mm |
+| Three-point bending | Cycle 1,500 | Peak displacement 0.0125 mm, R = 0, `hf = 0.006` mm, `hfc = 0.0003` mm at the notch tip |
+| Offset notches | Cycle 217, aligned | Both tips start at y = 25 mm. Peak displacement 0.05 mm, R = 0.10, `h_band = 0.05` mm |
+| CT Fatigue | Block 87, representing 870,000 cycles | Peak force 25 kN, R = 0.10, 20 load steps per represented cycle, fixed jump of 10,000 cycles, preview mesh with `h_fine = 0.4` mm |
+| SENT Fatigue | Cycle 598 | Peak displacement 0.001 mm, R = 0 |
+
+The flat-grooved, bending, aligned-notch and CT panels were computed with a separate local implementation using linear triangular elements. The bending run continued beyond the default 400 cycles. By cycle 1,500 the crack had grown 1.129 mm from the initial notch. In the aligned plate, the horizontal gap fell from 13.00 to 3.05 mm. The cracks were still separate at cycle 217. Both measurements use nodes with damage d ≥ 0.95 connected to the initial notch tips.
+
+The CT illustration uses a larger fixed jump and a coarser mesh than the [default CT run](#ct-fatigue). Its 87 blocks show the crack path. The represented cycle count should not be used to estimate fatigue life.
 
 ## Elastic fracture
 

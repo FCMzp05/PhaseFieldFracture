@@ -62,22 +62,22 @@ Use **Fit** to restore the full view and **Save Results** to copy the run to ano
 
 ## Benchmarks
 
-The eight [saved fields](docs/benchmarks.md#gallery-data) share a Turbo scale from 0 for intact material to 1 for fully fractured material.
+All eight panels show damage on the same Turbo scale, from 0 for intact material to 1 for fully fractured material. The [gallery settings](docs/benchmarks.md#gallery-data) identify the saved frames and explain where they differ from the default runs.
 
-![Saved damage fields for the eight benchmarks, grouped by fracture model and loading type, with a shared scale from zero to one](docs/assets/benchmarks.png)
+![Eight damage fields showing crack paths under monotonic and cyclic loading, including a diagonal crack between grooves and two approaching cracks in the aligned plate](docs/assets/benchmarks.png)
 
-| Benchmark | Physical problem | Paper |
-| :-- | :-- | :-- |
-| [SENT Tension](BenchmarkCases_Organized/ElasticFracture/ElasticFracture_SENT_Tension.jl) | Crack growth under tension | Fig. 4 |
-| [SENS Shear](BenchmarkCases_Organized/ElasticFracture/ElasticFracture_SENS_Shear.jl) | Crack deflection under shear | Fig. 5 |
-| [Double notch](BenchmarkCases_Organized/PlasticFracture/PlasticFracture_DoubleNotched.jl) | Biaxial loading of a ductile plate | Fig. 6 |
-| [Flat grooved](BenchmarkCases_Organized/PlasticFracture/PlasticFracture_FlatGrooved.jl) | Effect of isotropic hardening on fracture | Figs. 7–9 |
-| [Three-point bending](BenchmarkCases_Organized/ElasticFatigue/ElasticFatigue_TPB_AT1.jl) | Fatigue crack growth in a notched beam | Fig. 11 |
-| [Offset notches](BenchmarkCases_Organized/ElasticFatigue/ElasticFatigue_OffsetDoubleNotch.jl) | Coalescence of two fatigue cracks | Fig. 12 |
-| [CT Fatigue](BenchmarkCases_Organized/PlasticFatigue/PlasticFatigue_CT.jl) | Cyclic loading of GH4169 at 550 °C | Fig. 13 |
-| [SENT Fatigue](BenchmarkCases_Organized/PlasticFatigue/PlasticFatigue_SENT.jl) | Crack extension under cyclic plastic deformation | Figs. 14–15 |
+| Benchmark | Physical problem | Frame shown | Paper |
+| :-- | :-- | :-- | :-- |
+| [SENT Tension](BenchmarkCases_Organized/ElasticFracture/ElasticFracture_SENT_Tension.jl) | Crack growth under tension | 0.008 mm, spectral split | Fig. 4 |
+| [SENS Shear](BenchmarkCases_Organized/ElasticFracture/ElasticFracture_SENS_Shear.jl) | Crack deflection under shear | 0.020 mm, spectral split | Fig. 5 |
+| [Double notch](BenchmarkCases_Organized/PlasticFracture/PlasticFracture_DoubleNotched.jl) | Biaxial loading of a ductile plate | Step 24, displacement ratio 0.70 | Fig. 6 |
+| [Flat grooved](BenchmarkCases_Organized/PlasticFracture/PlasticFracture_FlatGrooved.jl) | Effect of isotropic hardening on fracture | Step 95, 0.190 mm, H/E = 0.10 | Figs. 7–9 |
+| [Three-point bending](BenchmarkCases_Organized/ElasticFatigue/ElasticFatigue_TPB_AT1.jl) | Fatigue crack growth in a notched beam | Cycle 1,500 | Fig. 11 |
+| [Offset notches](BenchmarkCases_Organized/ElasticFatigue/ElasticFatigue_OffsetDoubleNotch.jl) | Growth of two opposing fatigue cracks | Aligned, cycle 217 | Fig. 12 |
+| [CT Fatigue](BenchmarkCases_Organized/PlasticFatigue/PlasticFatigue_CT.jl) | Cyclic loading of GH4169 at 550 °C | Block 87, 10,000 cycles per block | Fig. 13 |
+| [SENT Fatigue](BenchmarkCases_Organized/PlasticFatigue/PlasticFatigue_SENT.jl) | Crack extension under cyclic plastic deformation | Cycle 598 | Figs. 14–15 |
 
-The [benchmark guide](docs/benchmarks.md) lists the eight commands, default parameters, output directories and field definitions.
+The CT panel uses a larger cycle jump to illustrate crack growth. See the [benchmark guide](docs/benchmarks.md#ct-fatigue) for the default loading history and output files.
 
 ## Computational framework
 
