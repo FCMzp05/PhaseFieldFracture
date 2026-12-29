@@ -18,3 +18,6 @@ gui_params_*.json
 new
 install.md
 README_latest.md
+
+/.venv/
+/docs/assets/workbench-demo.mp4

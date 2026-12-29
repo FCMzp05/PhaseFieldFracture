@@ -150,13 +150,65 @@ class GuiPostprocessTests(unittest.TestCase):
 
     def test_scale_ticks_cover_damage_small_displacements_and_zero(self):
         ticks, multiplier = gui_main.scale_ticks("d", 1., 240)
-        self.assertEqual([s for _, s in ticks], ["0.00", "0.25", "0.50", "0.75", "1.00"])
+        self.assertEqual([s for _, s in ticks], ["0", "0.25", "0.5", "0.75", "1"])
         self.assertEqual(multiplier, "")
         ticks, multiplier = gui_main.scale_ticks("mm", .000167, 120)
         self.assertEqual(multiplier, "×10⁻⁴")
         self.assertEqual(ticks[-1], (1., "1.67"))
         self.assertEqual(gui_main.scale_ticks("mm", 0., 120), ([(0., "0")], ""))
         self.assertLessEqual(len(gui_main.scale_ticks("MPa", 600, 60)[0]), 3)
+
+    def test_damage_uses_turbo_for_each_benchmark_and_keeps_other_palettes(self):
+        self._open_window()
+        w = self.window
+        source = self.temp_path / "result_final.vtu"
+        source.touch()
+        with mock.patch.object(w, "_start_spatial_read"):
+            for case in gui_main.CASE_REGISTRY:
+                self._select_case(case.case_id)
+                for field, palette in (("Damage", "turbo"), ("Displacement", "viridis"), ("Von Mises", "plasma")):
+                    w._show_spatial(w.compute_mesh, source, field)
+                    key = w.compute_mesh.spatial_key[0]
+                    self.assertEqual(key[2], palette)
+                    if field == "Damage":
+                        self.assertEqual(key[3], 1.)
+            w._spatial_queue.clear()
+
+    def test_numeric_damage_matches_the_study_and_preserves_raster_only_frames(self):
+        case = "double_notched_monotonic"
+        self._write_postprocess_manifest(case)
+        archive = gui_main.latest_manifest_path(case)
+        manifest = load_manifest(archive)
+        folder = Path(manifest.native_output_dir)
+        manifest.damage_paths.clear()
+        manifest.curve_csv_paths.clear()
+        for study in ("paper", "load_bias"):
+            target = folder / study
+            target.mkdir()
+            for name in ("damage_final.png", "damage_interval_step000001.png"):
+                image = QImage(20, 20, QImage.Format_RGB32)
+                image.fill(Qt.white)
+                image.save(str(target / name))
+                manifest.snapshot_paths.append(str(target / name))
+            vtk = target / "result_final.vtu"
+            vtk.touch()
+            manifest.vtk_paths.append(str(vtk))
+        write_manifest(archive, manifest)
+        self._open_window()
+        self._select_case(case)
+        w = self.window
+        for study in ("paper", "load_bias"):
+            w._current_state()["study_key"] = study
+            frames = w._history_paths_for_case(case, "Damage")
+            self.assertEqual(len(frames), 2)
+            self.assertIsNone(w._frame_source(frames[0]))
+            self.assertEqual(w._frame_source(frames[1]), folder / study / "result_final.vtu")
+        w.show()
+        w.tabs.setCurrentIndex(w.post_tab_index)
+        w._current_state()["history_selection"]["Damage"] = str(frames[0])
+        self._set_postprocess_view("Damage")
+        self.assertIn("Original colors", w.result_metadata.text())
+        self.assertTrue(w.postprocess_label.color_scale.isHidden())
 
     def test_shared_scale_uses_all_studies_and_invalidates_on_file_change(self):
         case = "double_notched_monotonic"
@@ -242,10 +294,15 @@ class GuiPostprocessTests(unittest.TestCase):
         canvas = w.curve_canvas
         before = dict(gui_main.mpl.rcParams)
         canvas.update_curve([0, 1, 2], [0, 9, 5])
-        canvas.update_curve([0, 1, 2], [0, 6, 4], 1)
+        canvas.update_curve([0, 1, 2], [0, 6, 4])
         line = canvas.axes.lines[0]
-        self.assertEqual((line.get_color(), line.get_linestyle()), ("#D55E00", "--"))
+        self.assertEqual((line.get_color(), line.get_linestyle()), ("black", "-"))
         self.assertEqual(list(line.get_ydata()), [0, 6, 4])
+        canvas.update_curves([{"x": [0, 1], "y": [0, 2], "label": "A"},
+                              {"x": [0, 1], "y": [0, 3], "label": "B"}])
+        self.assertEqual([line.get_linestyle() for line in canvas.axes.lines], ["-", "--"])
+        self.assertTrue(all(line.get_color() == "black" for line in canvas.axes.lines))
+        self.assertFalse(any(line.get_visible() for line in canvas.axes.get_xgridlines()))
         self.assertEqual(dict(gui_main.mpl.rcParams), before)
 
     def test_windows_install_hint_quotes_unicode_project_and_executable(self):
@@ -257,6 +314,40 @@ class GuiPostprocessTests(unittest.TestCase):
             hint, _ = diagnostics.report(diagnostics.summary(1))
         self.assertIn(r"& 'C:\Program Files\Julia\julia.exe' '--project=", hint)
         self.assertIn("实验 O''Brien' '-e' 'using Pkg; Pkg.instantiate()'", hint)
+
+    def test_solver_setup_does_not_discard_results_or_start_a_job(self):
+        self._write_postprocess_manifest("sent_tension")
+        with mock.patch.dict(os.environ, {"PFF_MANAGED": "1", "PFF_HOME": str(self.temp_path)}), \
+                mock.patch.object(gui_main.QMessageBox, "question", return_value=gui_main.QMessageBox.Cancel), \
+                mock.patch.object(gui_main.desktop, "solver_settings", return_value=None) as settings:
+            self._open_window()
+            w = self.window
+            w.show()
+            old = w._current_state()["manifest"]
+            self.assertIsNotNone(old)
+            with mock.patch.object(w, "_start_worker") as launch, mock.patch.object(gui_main, "GUI_DIR", self.temp_path):
+                w.start_mesh_generation()
+                w._current_state().update(mesh_ready=True, mesh_artifact_path=Path(old.mesh_paths[0]))
+                w.start_run()
+                self.assertIsNone(w._setup_process)
+                self.assertIs(w._current_state()["manifest"], old)
+                script = self.temp_path / "desktop.py"
+                script.write_text("print('test failure')\nraise SystemExit(1)\n", encoding="utf-8")
+                gui_main.QMessageBox.question.return_value = gui_main.QMessageBox.Yes
+                w.start_mesh_generation()
+                self._wait_for_mesh(lambda: w._setup_process is None)
+                dialog = w._setup_dialog
+                self.assertIn("test failure", dialog.findChild(gui_main.QPlainTextEdit).toPlainText())
+                retry = next(b for b in dialog.findChildren(gui_main.QPushButton) if b.text() == "Retry")
+                self.assertTrue(retry.isVisible())
+                script.write_text("print('test success')\n", encoding="utf-8")
+                settings.return_value = {"executable": "test"}
+                retry.click()
+                self._wait_for_mesh(lambda: w._setup_process is None)
+                self.assertTrue(w._solver_ready())
+                self.assertIs(w._current_state()["manifest"], old)
+                launch.assert_not_called()
+                w._setup_dialog.close()
 
     def test_protocol_case_exposes_von_mises_view_when_vtk_exists(self):
         self._write_postprocess_manifest("sent_tension", vtk_frames=2)

@@ -16,6 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import matplotlib as mpl
+from PyQt5 import QtCore
 from PyQt5.QtCore import (
     QEasingCurve,
     QEvent,
@@ -26,6 +27,7 @@ from PyQt5.QtCore import (
     QSize,
     QRectF,
     QPropertyAnimation,
+    QProcess,
     QThread,
     QTimer,
     Qt,
@@ -39,6 +41,7 @@ from PyQt5.QtWidgets import (
     QAction,
     QApplication,
     QComboBox,
+    QDialog,
     QFileDialog,
     QButtonGroup,
     QStyle,
@@ -93,6 +96,9 @@ from visual.gui_case_exporters import (
 )
 
 if __package__ in (None, ""):
+    if str(GUI_DIR) not in sys.path:
+        sys.path.insert(0, str(GUI_DIR))
+    import desktop
     from case_registry import (
         BOOL_FIELDS,
         CASE_DEFINITIONS,
@@ -112,6 +118,7 @@ if __package__ in (None, ""):
     )
     from run_manifest import RunManifest, dedupe_existing_paths, make_run_id, manifest_file_payloads, write_manifest
 else:
+    from . import desktop
     from .case_registry import (
         BOOL_FIELDS,
         CASE_DEFINITIONS,
@@ -144,7 +151,7 @@ DATA_FONTS = {
     "darwin": ("Helvetica Neue", "Helvetica", "Arial"),
     "win32": ("Arial", "Segoe UI"),
 }.get(sys.platform, ("Liberation Sans", "Noto Sans", "Arial")) + ("DejaVu Sans",)
-SERIES_STYLES = (("#0072B2", "-"), ("#D55E00", "--"), ("#009E73", "-."), ("#CC79A7", ":"))
+SERIES_STYLES = ("-", "--", "-.", ":")
 # Preserve the established paper figure typography only while producing files.
 EXPORT_STYLE = {
     "font.family": "serif",
@@ -462,6 +469,9 @@ def resolved_julia_project() -> str | None:
     explicit_project = os.environ.get("JULIA_PROJECT")
     if explicit_project:
         return explicit_project
+    installed = desktop.solver_settings()
+    if installed:
+        return installed["project"]
     repo_project = repo_julia_project_dir()
     if repo_project is not None:
         return str(repo_project)
@@ -476,6 +486,9 @@ def resolved_julia_depot() -> str | None:
     explicit_depot = os.environ.get("JULIA_DEPOT_PATH")
     if explicit_depot:
         return explicit_depot
+    installed = desktop.solver_settings()
+    if installed:
+        return installed["depot"]
     if repo_julia_project_dir() is not None:
         return None
     prefix = active_conda_prefix()
@@ -752,8 +765,8 @@ class CurveCanvas(FigureCanvas):
     def set_curve_kind(self, curve_kind: str):
         self._x_label, self._y_label = CURVE_AXIS_LABELS.get(curve_kind, ("x", "y"))
 
-    def update_curve(self, x_values, y_values, style_index=0):
-        self.update_curves([{"x": x_values, "y": y_values, "label": "", "style_index": style_index}])
+    def update_curve(self, x_values, y_values):
+        self.update_curves([{"x": x_values, "y": y_values, "label": ""}])
 
     def update_curves(self, series):
         series = [s for s in series if len(s["x"]) and len(s["y"])]
@@ -766,28 +779,22 @@ class CurveCanvas(FigureCanvas):
                 self.draw_idle()
             return
         if len(series) == 1 and len(ax.lines) == 1 and not series[0].get("label") and not ax.get_legend():
-            color, style = SERIES_STYLES[series[0].get("style_index", 0) % len(SERIES_STYLES)]
-            line = ax.lines[0]
-            line.set_data(series[0]["x"], series[0]["y"])
-            if line.get_color() != color:
-                line.set_color(color)
-                line.set_linestyle(style)
+            ax.lines[0].set_data(series[0]["x"], series[0]["y"])
             ax.relim()
             ax.autoscale_view()
         else:
             ax.clear()
             for index, item in enumerate(series):
-                color, style = SERIES_STYLES[item.get("style_index", index) % len(SERIES_STYLES)]
-                ax.plot(item["x"], item["y"], linewidth=1.9*self.PT, color=color,
-                        linestyle=style, label=item.get("label", ""))
-            ax.grid(True, color="#E5E5EA", linewidth=.8*self.PT)
-            ax.set_axisbelow(True)
+                position = item.get("style_index", index) if len(series) > 1 else 0
+                ax.plot(item["x"], item["y"], linewidth=1.6, color="black",
+                        linestyle=SERIES_STYLES[position % len(SERIES_STYLES)], label=item.get("label", ""))
+            ax.grid(False)
             for side, spine in ax.spines.items():
                 spine.set_visible(side in ("bottom", "left"))
-                spine.set_linewidth(self.PT)
-                spine.set_color("#34383D")
-            ax.tick_params(direction="out", colors="#41454A", labelsize=12*self.PT,
-                           length=4*self.PT, width=self.PT, pad=4*self.PT)
+                spine.set_linewidth(.8)
+                spine.set_color("black")
+            ax.tick_params(direction="in", colors="black", labelsize=12*self.PT,
+                           length=4, width=.8, pad=4*self.PT)
             for axis, intervals in ((ax.xaxis, 5), (ax.yaxis, 4)):
                 axis.set_major_locator(mpl.ticker.MaxNLocator(nbins=intervals, min_n_ticks=4))
                 formatter = mpl.ticker.ScalarFormatter(useOffset=False, useMathText=True)
@@ -802,8 +809,8 @@ class CurveCanvas(FigureCanvas):
                 columns = max(1, min(len(series), int((self.width()-95) / width)))
                 ax.legend(prop=self.tick_font, frameon=False, loc="lower center",
                           bbox_to_anchor=(.5, 1.03), ncols=columns, columnspacing=1.2, handlelength=2.6)
-        ax.set_xlabel(self._x_label, fontproperties=self.label_font, color="#252525")
-        ax.set_ylabel(self._y_label, fontproperties=self.label_font, color="#252525")
+        ax.set_xlabel(self._x_label, fontproperties=self.label_font, color="black")
+        ax.set_ylabel(self._y_label, fontproperties=self.label_font, color="black")
         self.draw_idle()
 
 
@@ -978,9 +985,8 @@ class SpatialReader(QThread):
         pen = raster.new_gc()
         self.legend = None
         if field == "Mesh":
-            pen.set_foreground("#9DA4AD")
-            pen.set_linewidth(.8)
-            pen.set_alpha(.9)
+            pen.set_foreground("black")
+            pen.set_linewidth(.55)
             pen.set_antialiased(True)
             pen.set_snap(False)
             for start in range(0, len(cells), 2048):
@@ -995,13 +1001,7 @@ class SpatialReader(QThread):
             if limit is None:
                 # Only a live preview can lack a completed comparison group.
                 limit = max(0., float(values.max()))
-            if palette == "jet":
-                # The nine control colours of the benchmark's ColorSchemes.jl :jet map.
-                cmap = mpl.colors.LinearSegmentedColormap.from_list("jet", [
-                    "#00007f", "#0000ff", "#007fff", "#00ffff", "#7fff7f",
-                    "#ffff00", "#ff7f00", "#ff0000", "#7f0000"], N=1024)
-            else:
-                cmap = mpl.colormaps[palette]
+            cmap = mpl.colormaps[palette]
             units = {"Damage": "d", "Displacement": "mm", "Von Mises": stress_unit}
             stops = cmap(np.linspace(0, 1 if limit else 0, 256), bytes=True)
             self.legend = (units[field], limit, stops)
@@ -1085,19 +1085,34 @@ class SpatialDrawing:
         painter.save()
         painter.translate(point(0, 0))
         painter.scale(scale, -scale)
-        pen = QPen(QColor("#34383D"), 1.5 / scale)
+        pen = QPen(Qt.black, 1.6 / scale)
         pen.setJoinStyle(Qt.RoundJoin)
         pen.setCapStyle(Qt.RoundCap)
         painter.setPen(pen)
         if not self.pixmap:
-            painter.setBrush(QColor("#f8f9fb"))
+            painter.setBrush(Qt.white)
         painter.drawPath(self.outline)
         painter.restore()
         mode = widget.annotation_mode
         if mode == "None" or rect.width() < 20 or rect.height() < 16:
             return
-        ink = QColor("#41454A")
-        guide = QPen(QColor("#A0A4AA"), 1.)
+        ink = QColor(Qt.black)
+        guide = QPen(ink, .6)
+        dimension_pen = QPen(ink, .8)
+
+        def arrowhead(tip, tail):
+            delta = tail - tip
+            length = math.hypot(delta.x(), delta.y())
+            if length < 1:
+                return
+            shaft = delta * (min(8., .32*length) / length)
+            offset = QPointF(-shaft.y(), shaft.x()) * .3
+            painter.save()
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(ink)
+            painter.drawPolygon(QPolygonF([tip, tip + shaft + offset, tip + shaft - offset]))
+            painter.restore()
+
         def text(pos, label, rotate=False):
             painter.save()
             painter.translate(pos)
@@ -1117,14 +1132,16 @@ class SpatialDrawing:
             painter.setPen(guide)
             for p in (a, b):
                 painter.drawLine(p+tick*side, p+shift+tick*side)
+            painter.setPen(dimension_pen)
             painter.drawLine(a+shift, b+shift)
+            arrowhead(a+shift, b+shift)
+            arrowhead(b+shift, a+shift)
             pos = (a+b)*.5 + shift + tick * (side*3.5)
             text(pos, label, vertical)
         def leader(p, dest, label):
-            painter.setPen(guide)
+            painter.setPen(dimension_pen)
             painter.drawLine(p, dest)
-            painter.setBrush(ink)
-            painter.drawEllipse(p, 1.7, 1.7)
+            arrowhead(p, dest)
             text(dest, label)
 
         bl, br, tl = rect.bottomLeft(), rect.bottomRight(), rect.topLeft()
@@ -1151,9 +1168,9 @@ class SpatialDrawing:
         if g.double:
             for center, r, sign in ((bl, g.r1, 1), (rect.topRight(), g.r2, -1)):
                 p = center + QPointF(sign, -sign)*(r*scale/math.sqrt(2))
-                target = center + QPointF(30*sign, -14*sign)
-                if r*scale < 70:
-                    target = center + QPointF(40*sign, 13*sign)
+                target = center + QPointF(20*sign, -20*sign)
+                if r*scale < 82:
+                    target = center + QPointF(26*sign, 13*sign)
                 leader(p, target, f"R {precise_number(r, 1)} mm")
         elif g.compact:
             start = point(0, 24)
@@ -1187,7 +1204,7 @@ def scale_ticks(unit, limit, height):
     """Use identical positions and labels for all frames with a shared scale."""
     if unit == "d":
         ticks = [0, .25, .5, .75, 1] if height >= 98 else [0, .5, 1]
-        return [(t, f"{t:.2f}") for t in ticks], ""
+        return [(t, f"{t:g}") for t in ticks], ""
     if limit == 0:
         return [(0., "0")], ""
     exponent = math.floor(math.log10(limit)) if limit < .01 or limit >= 1.e4 else 0
@@ -1241,7 +1258,7 @@ class ColorScale(QWidget):
             p.setFont(font)
             p.drawText(QPointF(left, y+offset), text)
             if text == "σ":
-                p.setPen(QPen(QColor("#252525"), 1.0))
+                p.setPen(QPen(Qt.black, 1.0))
                 wave = QPainterPath(QPointF(left+2, y-9))
                 wave.cubicTo(left+4, y-12, left+6, y-7, left+8, y-10)
                 p.drawPath(wave)
@@ -1270,7 +1287,7 @@ class ColorScale(QWidget):
         for index, color in enumerate(stops):
             gradient.setColorAt(index/(len(stops)-1), QColor(*map(int, color)))
         p.fillRect(bar, gradient)
-        p.setPen(QPen(QColor("#252525"), .9))
+        p.setPen(QPen(Qt.black, .94))
         p.drawRect(bar)
         self._title(p, bar.center().x(), bar.top() - (32 if multiplier else 13), unit)
         p.setFont(data_font(12))
@@ -1748,6 +1765,8 @@ class JuliaDiagnostics:
                     "then retry with JULIA_PROJECT set to this repository.\n\n" + command)
         if message.startswith("Could not launch Julia.") and not shutil.which(JULIA_COMMAND):
             hint = "Install Julia 1.12 and add its executable to PATH. Start the GUI again from a new terminal."
+        if hint and os.environ.get("PFF_MANAGED") == "1":
+            hint = "Open Settings → Set up Julia to check the installation and retry."
         context = [f"Julia project: {project}", f"Julia depot: {depot}"]
         if self.exit_code is not None:
             context.append(f"Exit code: {self.exit_code}")
@@ -1822,7 +1841,9 @@ class _JuliaWorker(QThread):
 
     def run(self):
         mesh = self.run_mode == "mesh"
-        cmd = [shutil.which(JULIA_COMMAND) or JULIA_COMMAND, str(self.script_path), str(self.params_path)]
+        installed = desktop.solver_settings()
+        julia = installed["executable"] if installed else shutil.which(JULIA_COMMAND) or JULIA_COMMAND
+        cmd = [julia, str(self.script_path), str(self.params_path)]
         if not mesh:
             self.status_update.emit("Preparing simulation…")
         success = False
@@ -2278,6 +2299,7 @@ class MainWindow(QMainWindow):
         self._fit_screen(QApplication.primaryScreen(), initial=True)
 
         self.worker = None
+        self._setup_process = None
         self.visual_export_workers: dict[tuple[str, str], VisualExportWorker] = {}
         self._render_worker = None
         self._save_worker = None
@@ -2550,6 +2572,9 @@ class MainWindow(QMainWindow):
         self.keep_cache_action.setCheckable(True)
         self.keep_cache_action.toggled.connect(self.on_keep_cache_toggled)
         self.more_menu.addAction(self.keep_cache_action)
+        if os.environ.get("PFF_MANAGED") == "1":
+            self.more_menu.addSeparator()
+            self.more_menu.addAction("Set up Julia…", self._setup_julia)
         self.more_menu.aboutToShow.connect(self._sync_view_actions)
         self.more_button.setMenu(self.more_menu)
         actions.addWidget(self.more_button)
@@ -4016,6 +4041,16 @@ class MainWindow(QMainWindow):
                 if match:
                     key = int(match[1]) if match[1] else "final"
                     state["frame_sources"][key] = source if key not in state["frame_sources"] else None
+        else:
+            # A tag is unique only inside its own study directory.
+            for source in map(Path, manifest.vtk_paths):
+                if source.stem.startswith("result_"):
+                    tag = source.stem.removeprefix("result_")
+                    state["frame_sources"][source.with_name(f"damage_{tag}.png")] = source
+                elif case_id == "tpb_fatigue":
+                    cycle = re.fullmatch(r"cycle_(\d+)", source.stem)
+                    if cycle and str(int(cycle[1])) == str(state["saved_params"].get("N_CYCLES")):
+                        state["frame_sources"][source.with_name("damage_final.png")] = source
         state["mesh_ready"] = any(Path(p).is_file() and p.endswith(".msh") for p in manifest.mesh_paths) or not case.mesh_stage_enabled
         state["mesh_artifact_path"] = self._first_file(manifest.mesh_paths, suffix=".msh")
         state["mesh_preview_path"] = self._first_file(manifest.mesh_paths, suffix=".png")
@@ -4587,7 +4622,7 @@ class MainWindow(QMainWindow):
         if not version:
             viewer.set_image(fallback, "Result file unavailable")
             return
-        palette = {"Mesh": "", "Damage": "turbo" if self._current_case_def().protocol_case_name else "jet",
+        palette = {"Mesh": "", "Damage": "turbo",
                    "Displacement": "viridis", "Von Mises": "plasma"}[field]
         if field == "Damage":
             limit = 1.
@@ -4674,6 +4709,9 @@ class MainWindow(QMainWindow):
         elif current:
             viewer.set_image(fallback, "This file has no compatible spatial data.")
             viewer.setToolTip(worker.error)
+            if viewer is self.compute_mesh and key[1] == "Damage" and viewer.has_image():
+                self.live_scale_hint.setText("Original colors")
+                self.live_scale_hint.show()
             if viewer is self.postprocess_label:
                 self._update_postprocess_meta_cards(self._current_postprocess_view())
         if current and viewer is self.postprocess_label:
@@ -4711,7 +4749,9 @@ class MainWindow(QMainWindow):
         if generated:
             return generated
         protocol = self._current_case_def().protocol_case_name
-        if sources and protocol:
+        if not protocol:
+            return sources.get(path)
+        if sources:
             match = re.fullmatch(rf"(?:snap|u_mag|von_mises)_{protocol}_(\d+)", path.stem)
             if match:
                 return sources.get(int(match[1]))
@@ -4744,6 +4784,7 @@ class MainWindow(QMainWindow):
             self.field_selector.button(index).setChecked(True)
         self.field_bar.setVisible(bool(damage and stress))
         self.compute_view_title.setVisible(not (damage and stress))
+        self.live_scale_hint.setText("Live scale")
         self.live_scale_hint.setVisible(index == 1 and bool(stress) and self.active_run_mode == "compute")
         if self._pending_scale and self._pending_scale[0] is self.compute_mesh:
             if not index or not stress:
@@ -4755,6 +4796,9 @@ class MainWindow(QMainWindow):
             self.compute_view_title.setText(("Damage", "Equivalent stress")[index])
             path = Path(choices[index])
             source = self._frame_source(path)
+            if field == "Damage" and self.active_run_mode != "compute" and (not source or not source.is_file()):
+                self.live_scale_hint.setText("Original colors")
+                self.live_scale_hint.show()
             if source:
                 self._show_spatial(self.compute_mesh, source, field, path if source != path else None)
             else:
@@ -5136,6 +5180,10 @@ class MainWindow(QMainWindow):
             if latest and not state["saved_studies"] and latest not in paths:
                 paths.append(latest)
             found = [p for p in paths if p.is_file()]
+            if view_name == "Damage" and found and manifest.vtk_paths and not CASE_DEFINITIONS[case_id].protocol_case_name:
+                covered = {state["frame_sources"].get(p) for p in found}
+                extra = [p for p in self._selected_paths(state, manifest.vtk_paths) if p not in covered]
+                return [Path(p) for p in dedupe_existing_paths([*found, *extra])]
             if view_name == "Von Mises":
                 if found and (len(found) == len(paths) or not manifest.vtk_paths):
                     return found
@@ -5160,7 +5208,7 @@ class MainWindow(QMainWindow):
         if path and path.suffix in (".msh", ".vtu"):
             meta = "Reading data…" if self.postprocess_label._loading else "Source coordinates unavailable"
         elif path and path.suffix == ".png" and view_name != "Visual Export":
-            meta = "Original image"
+            meta = "Original colors (no matching field)" if view_name == "Damage" else "Original image"
         elif view_name == "Curve" and self.postprocess_curve_canvas.axes.lines:
             line = self.postprocess_curve_canvas.axes.lines[0]
             unit = "kN" if self._current_case_def().curve_kind == "force_displacement" else "mm"
@@ -5227,9 +5275,7 @@ class MainWindow(QMainWindow):
         if not self._inputs_changed():
             self.curve_canvas.set_curve_kind(kind)
             if state["curve_x"] or self.curve_canvas.axes.lines:
-                studies = list(state["saved_studies"])
-                style = studies.index(state["study_key"]) if state["study_key"] in studies else 0
-                self.curve_canvas.update_curve(state["curve_x"], state["curve_y"], style)
+                self.curve_canvas.update_curve(state["curve_x"], state["curve_y"])
             if state["curve_y"]:
                 unit = "kN" if kind == "force_displacement" else "mm"
                 self.curve_peak.setText(f"Peak {max(state['curve_y']):.5g} {unit}")
@@ -5715,6 +5761,95 @@ class MainWindow(QMainWindow):
         self._set_busy_state(run_mode, case.case_id)
         self.worker.start()
 
+    def _solver_ready(self):
+        if os.environ.get("PFF_MANAGED") != "1":
+            return True
+        if self._setup_process is None and desktop.solver_settings():
+            return True
+        self._setup_julia()
+        return False
+
+    def _setup_julia(self):
+        if self.worker:
+            self._show_toast("Wait for the current task to finish.", "warning")
+            return
+        if self._setup_process:
+            self._setup_dialog.show()
+            self._setup_dialog.raise_()
+            return
+        message = ("Mesh generation and computation require Julia 1.12. Setup checks for an existing copy "
+                   "and downloads Julia if needed. You can browse saved results without it.")
+        if os.environ.get("JULIA_PROJECT"):
+            message += "\n\nSetup will check the packages in your JULIA_PROJECT without changing it."
+        else:
+            message += "\n\nSetup installs the project packages in your user environment."
+        if QMessageBox.question(self, "Set up Julia?", message, QMessageBox.Yes | QMessageBox.Cancel,
+                                QMessageBox.Cancel) != QMessageBox.Yes:
+            return
+        dialog = self._setup_dialog = QDialog(self)
+        dialog.setWindowTitle("Julia setup")
+        dialog.resize(550, 290)
+        layout = QVBoxLayout(dialog)
+        status = QLabel("Checking Julia and project packages…")
+        layout.addWidget(status)
+        details = QPlainTextEdit()
+        details.setReadOnly(True)
+        details.setFont(log_font())
+        details.setMaximumBlockCount(300)
+        layout.addWidget(details)
+        controls = QHBoxLayout()
+        controls.addStretch()
+        retry = QPushButton("Retry")
+        retry.hide()
+        controls.addWidget(retry)
+        close = QPushButton("Hide")
+        close.clicked.connect(dialog.close)
+        controls.addWidget(close)
+        layout.addLayout(controls)
+        process = self._setup_process = QProcess(dialog)
+        process.setProcessChannelMode(QProcess.MergedChannels)
+        process.setWorkingDirectory(str(REPO_ROOT))
+
+        def output():
+            while process.canReadLine():
+                details.appendPlainText(bytes(process.readLine()).decode("utf-8", "replace").rstrip())
+
+        def finished(code):
+            if self._setup_process is not process:
+                return
+            output()
+            tail = bytes(process.readAllStandardOutput()).decode("utf-8", "replace").strip()
+            if tail:
+                details.appendPlainText(tail)
+            self._setup_process = None
+            success = code == 0 and bool(desktop.solver_settings())
+            status.setText("Julia is ready. Start the mesh or computation when needed." if success
+                           else "Setup failed. Check the details below and retry.")
+            close.setText("Close")
+            retry.setVisible(not success)
+            dialog.setAttribute(Qt.WA_DeleteOnClose)
+            if self._closing:
+                dialog.close()
+                self._finish_close()
+            elif not success:
+                dialog.show()
+            elif not dialog.isVisible():
+                self._show_toast("Julia is ready.", "success")
+                dialog.deleteLater()
+
+        def failed_to_start(error):
+            if error == QProcess.FailedToStart:
+                details.appendPlainText(process.errorString())
+                finished(-1)
+
+        retry.clicked.connect(dialog.close)
+        retry.clicked.connect(self._setup_julia)
+        process.readyReadStandardOutput.connect(output)
+        process.errorOccurred.connect(failed_to_start)
+        process.finished.connect(finished)
+        dialog.show()
+        process.start(sys.executable, ["-I", "-u", "-X", "utf8", str(GUI_DIR / "desktop.py"), "julia"])
+
     def start_mesh_generation(self):
         if self.worker is not None:
             return
@@ -5724,6 +5859,8 @@ class MainWindow(QMainWindow):
             return
         if not case.mesh_stage_enabled:
             QMessageBox.warning(self, "Mesh Unavailable", "This benchmark builds its mesh during the compute stage.")
+            return
+        if not self._solver_ready():
             return
         try:
             params = self.collect_params()
@@ -5742,6 +5879,8 @@ class MainWindow(QMainWindow):
         self._start_worker("mesh", params, case, run_profile, scan_cases)
 
     def start_run(self):
+        if self.worker is not None:
+            return
         case = self._current_case_def()
         state = self._current_state()
         if not case.is_ready:
@@ -5749,6 +5888,8 @@ class MainWindow(QMainWindow):
             return
         if case.mesh_stage_enabled and (not state["mesh_ready"] or state["mesh_artifact_path"] is None or self._study_mesh_changed()):
             QMessageBox.warning(self, "Mesh Required", "Generate mesh first before running compute.")
+            return
+        if not self._solver_ready():
             return
         try:
             params = self.collect_params()
@@ -5915,6 +6056,12 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.close)
 
     def closeEvent(self, event):
+        if self._setup_process:
+            self._closing = True
+            self._setup_dialog.show()
+            self._show_toast("The workbench will close when Julia setup finishes.", "warning")
+            event.ignore()
+            return
         if self.worker is not None and self.worker.isRunning():
             self.stop_run()
             event.ignore()
@@ -6009,6 +6156,10 @@ class MainWindow(QMainWindow):
 
 def configure_qt():
     """Use logical coordinates and leave explicit Qt scaling preferences intact."""
+    # Some Qt 5 wheels lose non-Latin characters in their embedded plugin path.
+    plugins = Path(QtCore.__file__).parent / "Qt5" / "plugins"
+    if plugins.is_dir() and str(plugins) not in QApplication.libraryPaths():
+        QApplication.addLibraryPath(str(plugins))
     if "QT_ENABLE_HIGHDPI_SCALING" not in os.environ:
         QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
