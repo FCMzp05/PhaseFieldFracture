@@ -9,9 +9,10 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import meshio
+import numpy as np
 from PyQt5.QtCore import QPoint, QPointF, QPropertyAnimation, Qt
-from PyQt5.QtGui import QColor, QImage
-from PyQt5.QtGui import QWheelEvent
+from PyQt5.QtGui import QColor, QFontInfo, QFontMetricsF, QImage, QWheelEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QGraphicsOpacityEffect
 from PyQt5.QtWidgets import QApplication
@@ -146,6 +147,116 @@ class GuiPostprocessTests(unittest.TestCase):
             displacement_paths=displacement_paths + [str(displacement_png)],
         )
         write_manifest(self.manifest_dir / f"{case_id}_latest.json", manifest)
+
+    def test_scale_ticks_cover_damage_small_displacements_and_zero(self):
+        ticks, multiplier = gui_main.scale_ticks("d", 1., 240)
+        self.assertEqual([s for _, s in ticks], ["0.00", "0.25", "0.50", "0.75", "1.00"])
+        self.assertEqual(multiplier, "")
+        ticks, multiplier = gui_main.scale_ticks("mm", .000167, 120)
+        self.assertEqual(multiplier, "×10⁻⁴")
+        self.assertEqual(ticks[-1], (1., "1.67"))
+        self.assertEqual(gui_main.scale_ticks("mm", 0., 120), ([(0., "0")], ""))
+        self.assertLessEqual(len(gui_main.scale_ticks("MPa", 600, 60)[0]), 3)
+
+    def test_shared_scale_uses_all_studies_and_invalidates_on_file_change(self):
+        case = "double_notched_monotonic"
+        self._write_postprocess_manifest(case)
+        manifest = load_manifest(gui_main.latest_manifest_path(case))
+        paths = [self.temp_path / study / "result_final.vtu" for study in ("paper", "load_bias")]
+        manifest.vtk_paths = [str(p) for p in paths]
+        fields = {}
+        for i, path in enumerate(paths):
+            path.parent.mkdir()
+            path.write_bytes(b"v1")
+            fields[path] = mock.Mock(point_data={
+                "u": np.array([[3., 4.]]) * i,
+                "sigmaeq": np.array([120. + 180.*i] * 60 + [1800.]),
+            }, cell_data={})
+        with mock.patch.object(gui_main, "read_mesh_cached", side_effect=fields.__getitem__) as read:
+            worker = gui_main.FieldRangeWorker(manifest, field="Displacement", unit="mm")
+            worker.run()
+            self.assertFalse(worker.error)
+            self.assertEqual(worker.limit, 5.)
+            self.assertEqual(read.call_count, 2)
+            worker.previous = (worker.version_map, worker.runtime_version, worker.limit)
+            worker.run()
+            self.assertEqual(read.call_count, 2)
+            paths[1].write_bytes(b"changed")
+            fields[paths[1]].point_data["u"][:] = 0.
+            worker.run()
+            self.assertEqual(worker.limit, 0.)
+            stress = gui_main.FieldRangeWorker(manifest)
+            stress.run()
+            self.assertFalse(stress.error)
+            self.assertEqual(stress.limit, 400.)
+            paths[0].unlink()
+            stress.run()
+            self.assertIn("Missing VTU", stress.error)
+
+    def test_shared_displacement_scale_does_not_replace_frame_extrema(self):
+        self._write_postprocess_manifest("sent_tension", vtk_frames=2)
+        archive = gui_main.latest_manifest_path("sent_tension")
+        manifest = load_manifest(archive)
+        manifest.displacement_paths = []
+        write_manifest(archive, manifest)
+        frames = {}
+        for i, path in enumerate(manifest.vtk_paths):
+            frames[Path(path)] = meshio.Mesh(
+                np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]),
+                [("triangle", np.array([[0, 1, 2]]))],
+                point_data={"uh": np.array([[0., 0.], [.123456789, 0.], [float(i), 0.]])},
+            )
+        self._open_window()
+        w = self.window
+        w.show()
+        w.tabs.setCurrentIndex(w.post_tab_index)
+        viewer = w.postprocess_label
+        def ready():
+            return not (w._render_worker or w._spatial_reader or viewer._loading)
+
+        with mock.patch.object(gui_main, "read_mesh_cached", side_effect=frames.__getitem__):
+            self._set_postprocess_view("Displacement")
+            self._wait_for_mesh(ready)
+            self.assertEqual(viewer.image_label.drawing.legend[:2], ("mm", 1.))
+            viewer.zoom_in()
+            zoom = viewer._current_scale_factor()
+            with mock.patch.object(gui_main.FieldRangeWorker, "start") as rescan:
+                w.postprocess_timeline_slider.setValue(0)
+                self._wait_for_mesh(ready)
+                rescan.assert_not_called()
+            self.assertEqual(viewer._current_scale_factor(), zoom)
+            self.assertEqual(viewer.image_label.drawing.legend[:2], ("mm", 1.))
+            self.assertEqual(w.fact_values["Maximum"][1].text(), "0.1235 mm")
+            self.assertIn("0.123456789 mm", w.fact_values["Maximum"][1].toolTip())
+            self.assertEqual(w.fact_values["Minimum"][1].text(), "0 mm")
+            self._set_postprocess_view("Damage")
+            self.assertTrue(viewer.color_scale.isHidden())
+
+    def test_chart_fonts_styles_and_data_stay_local_to_the_gui(self):
+        self._open_window()
+        w = self.window
+        self.assertTrue(QFontInfo(w.log_box.font()).fixedPitch())
+        metrics = QFontMetricsF(gui_main.data_font())
+        widths = [metrics.horizontalAdvance(c) for c in "0123456789"]
+        self.assertLess(max(widths)-min(widths), .1)
+        canvas = w.curve_canvas
+        before = dict(gui_main.mpl.rcParams)
+        canvas.update_curve([0, 1, 2], [0, 9, 5])
+        canvas.update_curve([0, 1, 2], [0, 6, 4], 1)
+        line = canvas.axes.lines[0]
+        self.assertEqual((line.get_color(), line.get_linestyle()), ("#D55E00", "--"))
+        self.assertEqual(list(line.get_ydata()), [0, 6, 4])
+        self.assertEqual(dict(gui_main.mpl.rcParams), before)
+
+    def test_windows_install_hint_quotes_unicode_project_and_executable(self):
+        diagnostics = gui_main.JuliaDiagnostics()
+        diagnostics.record("ERROR: Package Gmsh is required but does not seem to be installed")
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(gui_main, "JULIA_COMMAND", r"C:\Program Files\Julia\julia.exe"), \
+                mock.patch.object(gui_main, "REPO_ROOT", self.temp_path / "实验 O'Brien"):
+            hint, _ = diagnostics.report(diagnostics.summary(1))
+        self.assertIn(r"& 'C:\Program Files\Julia\julia.exe' '--project=", hint)
+        self.assertIn("实验 O''Brien' '-e' 'using Pkg; Pkg.instantiate()'", hint)
 
     def test_protocol_case_exposes_von_mises_view_when_vtk_exists(self):
         self._write_postprocess_manifest("sent_tension", vtk_frames=2)

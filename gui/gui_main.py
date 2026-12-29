@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 from collections import OrderedDict, deque
+from functools import lru_cache
 from pathlib import Path
 
 import matplotlib as mpl
@@ -31,7 +32,8 @@ from PyQt5.QtCore import (
     pyqtSignal,
 )
 from PyQt5.QtGui import (
-    QColor, QCursor, QFontDatabase, QImage, QImageReader, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform,
+    QColor, QCursor, QFont, QFontDatabase, QFontInfo, QFontMetricsF, QImage, QImageReader,
+    QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform,
 )
 from PyQt5.QtWidgets import (
     QAction,
@@ -73,6 +75,7 @@ from PyQt5.QtWidgets import (
 
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
+from matplotlib.font_manager import FontProperties, fontManager
 
 
 GUI_DIR = Path(__file__).resolve().parent
@@ -136,17 +139,21 @@ VISUAL_EXPORT_DIR = RESULTS_DIR / "visual_exports"
 STOP_FLAG = GUI_DIR / "gui_stop.flag"
 TRANSIENT_CACHE_PREF_PATH = GUI_DIR / ".gui_cache_pref.json"
 DEFAULT_PARAMS_PATH = GUI_DIR / "params_default.json"
-PREFERRED_SERIF_FONT_FAMILY = "Times"
-SERIF_FONT_FAMILY_CANDIDATES = (
-    PREFERRED_SERIF_FONT_FAMILY,
-    "Times New Roman",
-    "Nimbus Roman No9 L",
-    "TeX Gyre Termes",
-    "Liberation Serif",
-    "DejaVu Serif",
-)
 APP_FONT_SIZE = 13
-PLOT_FONT_SIZE = 16
+DATA_FONTS = {
+    "darwin": ("Helvetica Neue", "Helvetica", "Arial"),
+    "win32": ("Arial", "Segoe UI"),
+}.get(sys.platform, ("Liberation Sans", "Noto Sans", "Arial")) + ("DejaVu Sans",)
+SERIES_STYLES = (("#0072B2", "-"), ("#D55E00", "--"), ("#009E73", "-."), ("#CC79A7", ":"))
+# Preserve the established paper figure typography only while producing files.
+EXPORT_STYLE = {
+    "font.family": "serif",
+    "font.serif": ["Times", "Times New Roman", "Nimbus Roman No9 L", "TeX Gyre Termes",
+                   "Liberation Serif", "DejaVu Serif"],
+    "font.size": 16, "axes.titlesize": 16, "axes.labelsize": 16,
+    "xtick.labelsize": 16, "ytick.labelsize": 16, "legend.fontsize": 16,
+    "xtick.direction": "in", "ytick.direction": "in",
+}
 ANIMATION_TOAST_STAY_MS = 2200
 LIVE_CURVE_REFRESH_INTERVAL_MS = 120
 POSTPROCESS_REFRESH_DEBOUNCE_MS = 16
@@ -271,20 +278,53 @@ def same_study(a, b, keys=STUDY_FIELDS):
         return False
 
 
-mpl.rcParams.update(
-    {
-        "font.family": "serif",
-        "font.serif": list(SERIF_FONT_FAMILY_CANDIDATES),
-        "font.size": PLOT_FONT_SIZE,
-        "axes.titlesize": PLOT_FONT_SIZE,
-        "axes.labelsize": PLOT_FONT_SIZE,
-        "xtick.labelsize": PLOT_FONT_SIZE,
-        "ytick.labelsize": PLOT_FONT_SIZE,
-        "legend.fontsize": PLOT_FONT_SIZE,
-        "xtick.direction": "in",
-        "ytick.direction": "in",
-    }
-)
+@lru_cache(maxsize=1)
+def data_family():
+    installed = set(QFontDatabase().families())
+    chart_fonts = {entry.name for entry in fontManager.ttflist}
+    if "DejaVu Sans" not in installed:
+        bundled = Path(mpl.get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf"
+        if QFontDatabase.addApplicationFont(str(bundled)) >= 0:
+            installed.add("DejaVu Sans")
+    for family in DATA_FONTS:
+        if family in installed and family in chart_fonts:
+            metrics = QFontMetricsF(QFont(family))
+            widths = [metrics.horizontalAdvance(c) for c in "0123456789"]
+            if max(widths) - min(widths) < .1:
+                return family
+    return QFontDatabase.systemFont(QFontDatabase.FixedFont).family()
+
+
+def data_font(pixels=13, italic=False):
+    font = QFont()
+    font.setFamilies([data_family(), "DejaVu Sans"])
+    font.setPixelSize(pixels)
+    font.setItalic(italic)
+    return font
+
+
+def log_font():
+    font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+    if not QFontInfo(font).fixedPitch():
+        database = QFontDatabase()
+        for family in ("Consolas", "Menlo", "Liberation Mono", "DejaVu Sans Mono", "Courier New"):
+            if database.isFixedPitch(family):
+                font = QFont(family)
+                break
+        else:
+            font = QFont()
+            font.setStyleHint(QFont.Monospace)
+            font.setFixedPitch(True)
+    font.setPixelSize(12)
+    return font
+
+
+def display_value(value):
+    if not math.isfinite(value):
+        return "Unavailable"
+    if value == 0:
+        return "0"
+    return f"{value:.3e}" if abs(value) < .001 or abs(value) >= 10000 else f"{value:.4g}"
 
 
 def mesh_file_name(protocol_case_name: str) -> str:
@@ -658,6 +698,7 @@ class StudyDelegate(QStyledItemDelegate):
         ratio = index.data(Qt.UserRole + 1)
         if ratio:
             painter.save()
+            painter.setFont(data_font())
             painter.setPen(QColor("#0057ae" if option.state & QStyle.State_Selected else "#626267"))
             painter.drawText(option.rect.adjusted(8, 0, -9, 0), Qt.AlignVCenter | Qt.AlignRight, ratio)
             painter.restore()
@@ -692,20 +733,27 @@ class CaseDelegate(QStyledItemDelegate):
 
 
 class CurveCanvas(FigureCanvas):
+    # QtAgg multiplies the base DPI by the screen DPR. Convert logical pixels only once.
+    DPI = 96
+    PT = 72 / DPI
+
     def __init__(self):
-        self.figure = Figure(figsize=(5, 3), dpi=96, layout="constrained")
+        self.figure = Figure(figsize=(5, 3), dpi=self.DPI, layout="constrained")
         self.axes = self.figure.add_subplot(111)
-        self._x_label, self._y_label = CURVE_AXIS_LABELS["force_displacement"]
+        self.set_curve_kind("force_displacement")
         super().__init__(self.figure)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.setMinimumHeight(150)
         self.axes.set_visible(False)
+        family = [data_family(), "DejaVu Sans"]
+        self.tick_font = FontProperties(family=family, size=12*self.PT, math_fontfamily="dejavusans")
+        self.label_font = FontProperties(family=family, size=13*self.PT, math_fontfamily="dejavusans")
 
     def set_curve_kind(self, curve_kind: str):
         self._x_label, self._y_label = CURVE_AXIS_LABELS.get(curve_kind, ("x", "y"))
 
-    def update_curve(self, x_values, y_values):
-        self.update_curves([{"x": x_values, "y": y_values, "label": ""}])
+    def update_curve(self, x_values, y_values, style_index=0):
+        self.update_curves([{"x": x_values, "y": y_values, "label": "", "style_index": style_index}])
 
     def update_curves(self, series):
         series = [s for s in series if len(s["x"]) and len(s["y"])]
@@ -718,30 +766,46 @@ class CurveCanvas(FigureCanvas):
                 self.draw_idle()
             return
         if len(series) == 1 and len(ax.lines) == 1 and not series[0].get("label") and not ax.get_legend():
-            ax.lines[0].set_data(series[0]["x"], series[0]["y"])
+            color, style = SERIES_STYLES[series[0].get("style_index", 0) % len(SERIES_STYLES)]
+            line = ax.lines[0]
+            line.set_data(series[0]["x"], series[0]["y"])
+            if line.get_color() != color:
+                line.set_color(color)
+                line.set_linestyle(style)
             ax.relim()
             ax.autoscale_view()
         else:
             ax.clear()
-            for item in series:
-                color = item.get("color") or ("#0066cc" if len(series) == 1 else None)
-                ax.plot(item["x"], item["y"], linewidth=1.6, color=color, label=item.get("label", ""))
-            ax.grid(True, color="#e7e7ec", linewidth=0.7)
+            for index, item in enumerate(series):
+                color, style = SERIES_STYLES[item.get("style_index", index) % len(SERIES_STYLES)]
+                ax.plot(item["x"], item["y"], linewidth=1.9*self.PT, color=color,
+                        linestyle=style, label=item.get("label", ""))
+            ax.grid(True, color="#E5E5EA", linewidth=.8*self.PT)
             ax.set_axisbelow(True)
             for side, spine in ax.spines.items():
                 spine.set_visible(side in ("bottom", "left"))
-                spine.set_color("#a0a0a6")
-            ax.tick_params(direction="out", colors="#55555b", labelsize=9, length=3)
-            ax.xaxis.set_major_locator(mpl.ticker.MaxNLocator(nbins=5))
-            ax.yaxis.set_major_locator(mpl.ticker.MaxNLocator(nbins=4))
-            ax.ticklabel_format(useOffset=False, scilimits=(-3, 4))
-            for axis in (ax.xaxis, ax.yaxis):
-                axis.get_offset_text().set_fontsize(9)
+                spine.set_linewidth(self.PT)
+                spine.set_color("#34383D")
+            ax.tick_params(direction="out", colors="#41454A", labelsize=12*self.PT,
+                           length=4*self.PT, width=self.PT, pad=4*self.PT)
+            for axis, intervals in ((ax.xaxis, 5), (ax.yaxis, 4)):
+                axis.set_major_locator(mpl.ticker.MaxNLocator(nbins=intervals, min_n_ticks=4))
+                formatter = mpl.ticker.ScalarFormatter(useOffset=False, useMathText=True)
+                formatter.set_powerlimits((-3, 4))
+                axis.set_major_formatter(formatter)
+                axis.get_offset_text().set_fontproperties(self.tick_font)
+                for label in axis.get_ticklabels():
+                    label.set_fontproperties(self.tick_font)
             if any(item.get("label") for item in series):
-                ax.legend(fontsize=9, frameon=False, loc="best")
-        ax.set_xlabel(self._x_label, fontsize=10)
-        ax.set_ylabel(self._y_label, fontsize=10)
+                metrics = QFontMetricsF(data_font(12))
+                width = max(metrics.horizontalAdvance(s.get("label", "")) for s in series) + 62
+                columns = max(1, min(len(series), int((self.width()-95) / width)))
+                ax.legend(prop=self.tick_font, frameon=False, loc="lower center",
+                          bbox_to_anchor=(.5, 1.03), ncols=columns, columnspacing=1.2, handlelength=2.6)
+        ax.set_xlabel(self._x_label, fontproperties=self.label_font, color="#252525")
+        ax.set_ylabel(self._y_label, fontproperties=self.label_font, color="#252525")
         self.draw_idle()
+
 
 class SpecimenGeometry:
     """Undeformed dimensions in millimetres, in the same axes as the benchmark scripts."""
@@ -832,6 +896,32 @@ class SpecimenGeometry:
                    for x, y in self.features)
 
 
+def spatial_values(mesh, field):
+    """Read native node or cell values in the file's order, without interpolation."""
+    import numpy as np
+
+    key = {"Damage": "d", "Displacement": "uh", "Von Mises": "sigmaeq"}[field]
+    if key == "uh" and key not in mesh.point_data and key not in mesh.cell_data:
+        key = "u"
+    if key in mesh.point_data:
+        values = np.asarray(mesh.point_data[key], dtype=float)
+        nodal = True
+    elif key in mesh.cell_data:
+        blocks = [mesh.cell_data[key][i] for i, block in enumerate(mesh.cells)
+                  if block.type in ("triangle", "triangle6")]
+        values = np.concatenate(blocks).astype(float, copy=False)
+        nodal = False
+    else:
+        raise KeyError(f"No {field.lower()} data")
+    if field == "Displacement":
+        if values.ndim != 2 or values.shape[1] < 2:
+            raise ValueError("Expected a two-component displacement")
+        values = np.linalg.norm(values[:, :2], axis=1)
+    if not np.isfinite(values).all() or not values.size:
+        raise ValueError("Missing or non-finite field data")
+    return values.ravel(), nodal
+
+
 class SpatialReader(QThread):
     """Rasterise the original triangles off the GUI thread, without resampling a screenshot."""
 
@@ -853,7 +943,7 @@ class SpatialReader(QThread):
         from matplotlib.path import Path as PlotPath
         from matplotlib.transforms import Affine2D
 
-        version, field, palette, limit, resolution, stress_unit = self.key
+        version, field, palette, limit, resolution, stress_unit, material = self.key
         mesh = read_mesh_cached(version[0])
         points = np.asarray(mesh.points[:, :2], dtype=float)
         blocks = [(i, block.data[:, :3]) for i, block in enumerate(mesh.cells)
@@ -861,6 +951,17 @@ class SpatialReader(QThread):
         if not blocks or any(block.type in ("quad", "quad8", "quad9") for block in mesh.cells):
             raise ValueError("No complete triangular surface")
         cells = np.concatenate([part for _, part in blocks])
+        if field != "Mesh":
+            try:
+                values, nodal = spatial_values(mesh, field)
+            except KeyError:
+                if field != "Von Mises" or material is None:
+                    raise
+                points, cells, _ = _triangulation(mesh)
+                values = _compute_protocol_von_mises(points, cells, None, mesh, *material)
+                nodal = True
+            if len(values) != (len(points) if nodal else len(cells)):
+                raise ValueError("Incomplete field data")
         lo = points[np.unique(cells)]
         x, y = lo.min(axis=0)
         w, h = lo.max(axis=0) - (x, y)
@@ -877,9 +978,10 @@ class SpatialReader(QThread):
         pen = raster.new_gc()
         self.legend = None
         if field == "Mesh":
-            pen.set_foreground("#8795a5")
-            pen.set_linewidth(.7)
-            pen.set_alpha(.86)
+            pen.set_foreground("#9DA4AD")
+            pen.set_linewidth(.8)
+            pen.set_alpha(.9)
+            pen.set_antialiased(True)
             pen.set_snap(False)
             for start in range(0, len(cells), 2048):
                 if self.isInterruptionRequested():
@@ -889,25 +991,10 @@ class SpatialReader(QThread):
                 codes = np.tile(np.array([1, 2, 2, 79], dtype=np.uint8), len(part))
                 raster.draw_path(pen, PlotPath(vertices, codes), transform)
         else:
-            key = {"Damage": "d", "Displacement": "uh", "Von Mises": "sigmaeq"}[field]
-            if key == "uh" and key not in mesh.point_data and key not in mesh.cell_data:
-                key = "u"
-            if key in mesh.point_data:
-                values = np.asarray(mesh.point_data[key], dtype=float)
-                nodal = True
-            elif key in mesh.cell_data:
-                values = np.concatenate([mesh.cell_data[key][i] for i, _ in blocks])
-                nodal = False
-            else:
-                raise ValueError(f"No {field.lower()} data")
-            if field == "Displacement":
-                values = np.linalg.norm(values[:, :2], axis=1)
-            values = values.reshape(-1)
-            if len(values) != (len(points) if nodal else len(cells)) or not np.isfinite(values).all():
-                raise ValueError("Incomplete field data")
             self.data_range = float(values.min()), float(values.max())
-            if not limit:
-                limit = max(1.e-12, float(np.percentile(values, 98) if field == "Von Mises" else values.max()))
+            if limit is None:
+                # Only a live preview can lack a completed comparison group.
+                limit = max(0., float(values.max()))
             if palette == "jet":
                 # The nine control colours of the benchmark's ColorSchemes.jl :jet map.
                 cmap = mpl.colors.LinearSegmentedColormap.from_list("jet", [
@@ -916,7 +1003,7 @@ class SpatialReader(QThread):
             else:
                 cmap = mpl.colormaps[palette]
             units = {"Damage": "d", "Displacement": "mm", "Von Mises": stress_unit}
-            stops = cmap(np.linspace(0, 1, 64), bytes=True)
+            stops = cmap(np.linspace(0, 1 if limit else 0, 256), bytes=True)
             self.legend = (units[field], limit, stops)
             colors = cmap(mpl.colors.Normalize(0., limit)(values))
             for start in range(0, len(cells), 8192):
@@ -935,9 +1022,26 @@ class SpatialReader(QThread):
         ids, counts = np.unique(edges[:, 0].astype(np.int64) * len(points) + edges[:, 1], return_counts=True)
         boundary = ids[counts == 1]
         self.outline = QPainterPath()
-        for (ax, ay), (bx, by) in zip(points[boundary // len(points)], points[boundary % len(points)]):
-            self.outline.moveTo(float(ax), float(ay))
-            self.outline.lineTo(float(bx), float(by))
+        # Join neighbouring edges so antialiasing does not darken each shared endpoint.
+        neighbours = {}
+        for a, b in zip(boundary // len(points), boundary % len(points)):
+            if a != b:
+                neighbours.setdefault(a, set()).add(b)
+                neighbours.setdefault(b, set()).add(a)
+        while neighbours:
+            start = node = next(iter(neighbours))
+            self.outline.moveTo(*points[node])
+            while node in neighbours:
+                other = neighbours[node].pop()
+                neighbours[other].remove(node)
+                for vertex in (node, other):
+                    if not neighbours[vertex]:
+                        del neighbours[vertex]
+                node = other
+                if node == start:
+                    self.outline.closeSubpath()
+                    break
+                self.outline.lineTo(*points[node])
         self.image = QImage(raster.buffer_rgba(), width, height, 4 * width, QImage.Format_RGBA8888).copy()
 
 
@@ -947,6 +1051,7 @@ class SpatialDrawing:
         self.pixmap = None
         self.legend = None
         self.filtered = None
+        self.provisional = False
         if layer:
             self.pixmap, self.bounds, self.outline, self.legend, matched, self.counts, self.has_stress, self.data_range = layer
             if not matched:
@@ -958,8 +1063,8 @@ class SpatialDrawing:
     def plot_rect(self, width, height):
         _, _, w, h = self.bounds
         compact = width < 390 or height < 270
-        left = 52 if compact else 75
-        right = (78 if compact else 98) if self.legend else (26 if compact else 54)
+        left = 52 if compact else 69
+        right = 12 if compact else 18
         top, bottom = (22, 49) if compact else (38, 70)
         scale = min(max(8, width - left - right) / w, max(8, height - top - bottom) / h)
         return QRectF((width+left-right-scale*w)/2, (height+top-bottom-scale*h)/2, scale*w, scale*h)
@@ -968,9 +1073,7 @@ class SpatialDrawing:
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
         painter.fillRect(widget.rect(), Qt.white)
-        font = widget.font()
-        font.setPixelSize(12)
-        painter.setFont(font)
+        painter.setFont(data_font(12))
         rect = self.plot_rect(widget.width(), widget.height())
         x, y, w, h = self.bounds
         scale = rect.width()/w
@@ -982,8 +1085,7 @@ class SpatialDrawing:
         painter.save()
         painter.translate(point(0, 0))
         painter.scale(scale, -scale)
-        pen = QPen(QColor("#494a50"), 1.55)
-        pen.setCosmetic(True)
+        pen = QPen(QColor("#34383D"), 1.5 / scale)
         pen.setJoinStyle(Qt.RoundJoin)
         pen.setCapStyle(Qt.RoundCap)
         painter.setPen(pen)
@@ -991,13 +1093,11 @@ class SpatialDrawing:
             painter.setBrush(QColor("#f8f9fb"))
         painter.drawPath(self.outline)
         painter.restore()
-        if self.legend:
-            self._legend(painter, rect, widget.width())
         mode = widget.annotation_mode
         if mode == "None" or rect.width() < 20 or rect.height() < 16:
             return
-        ink = QColor("#525258")
-        guide = QPen(QColor("#a1a1a8"), 1.)
+        ink = QColor("#41454A")
+        guide = QPen(QColor("#A0A4AA"), 1.)
         def text(pos, label, rotate=False):
             painter.save()
             painter.translate(pos)
@@ -1054,12 +1154,12 @@ class SpatialDrawing:
                 target = center + QPointF(30*sign, -14*sign)
                 if r*scale < 70:
                     target = center + QPointF(40*sign, 13*sign)
-                leader(p, target, f"R{r:g} mm")
+                leader(p, target, f"R {precise_number(r, 1)} mm")
         elif g.compact:
             start = point(0, 24)
             dimension(start, point(14, 24), 29, "14 mm")
             p = point(8 + 5/math.sqrt(2), 35 + 5/math.sqrt(2))
-            leader(p, p + QPointF(45, -28), "Ø10 mm")
+            leader(p, p + QPointF(45, -28), "Ø 10 mm")
             if detailed:
                 dimension(point(8, 13), point(8, 35), 96, "22 mm")
         elif g.beam:
@@ -1073,29 +1173,130 @@ class SpatialDrawing:
                 dimension(bl, point(0, yl), -11, f"{yl:g} mm")
                 dimension(br, point(w, yr), 13, f"{yr:g} mm")
             if g.grooved or detailed:
-                label = "R2.5 mm" if g.grooved else "2.5 mm"
+                label = "R 2.5 mm" if g.grooved else "2.5 mm"
                 leader(point(2.5, yl), point(0, yl) + QPointF(-88, -34), label)
-                if detailed and rect.right() + 112 < widget.width() - (80 if self.legend else 0):
+                if detailed and rect.right() + 112 < widget.width():
                     leader(point(w-2.5, yr), point(w, yr) + QPointF(72, -34), label)
             if g.offset and detailed:
                 text((rect.topLeft()+rect.topRight())*.5 - QPointF(0, 16), f"{abs(yl-yr):g} mm offset")
         else:
             dimension(point(0, h/2), point(g.a, h/2), 27, f"{g.a:g} mm")
 
-    def _legend(self, painter, rect, width):
-        unit, maximum, stops = self.legend
-        height = min(240, max(44, rect.height() * .7))
-        bar = QRectF(max(rect.right()+16, width-78), rect.center().y()-height/2, 10, height)
-        gradient = QLinearGradient(bar.bottomLeft(), bar.topLeft())
-        for i, color in enumerate(stops):
-            gradient.setColorAt(i/(len(stops)-1), QColor(*map(int, color)))
-        painter.fillRect(bar, gradient)
-        painter.setPen(QColor("#525258"))
-        painter.drawText(QRectF(bar.left()-8, bar.top()-22, 40, 18), Qt.AlignCenter, unit)
-        for value in (0, .5, 1):
-            painter.drawText(QRectF(bar.right()+5, bar.bottom()-value*height-9, 64, 18),
-                             Qt.AlignLeft | Qt.AlignVCenter, f"{value * maximum:.3g}")
 
+def scale_ticks(unit, limit, height):
+    """Use identical positions and labels for all frames with a shared scale."""
+    if unit == "d":
+        ticks = [0, .25, .5, .75, 1] if height >= 98 else [0, .5, 1]
+        return [(t, f"{t:.2f}") for t in ticks], ""
+    if limit == 0:
+        return [(0., "0")], ""
+    exponent = math.floor(math.log10(limit)) if limit < .01 or limit >= 1.e4 else 0
+    factor = 10. ** exponent
+    upper = limit / factor
+    count = 4 if height >= 100 else 2
+    ticks = mpl.ticker.MaxNLocator(nbins=count, steps=(1, 2, 2.5, 5, 10)).tick_values(0, upper)
+    interior = [float(x) for x in ticks if 0 < x < upper and (upper-x)*height/upper > 21]
+    if len(interior) < count-1:
+        interior = [upper*i/count for i in range(1, count)]
+    labels = [(v/upper, f"{v:.4g}") for v in (0., *interior, upper)]
+    power = str(exponent).translate(str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹"))
+    return labels, f"×10{power}" if exponent else ""
+
+
+class ColorScale(QWidget):
+    """The scale stays in the viewport while the specimen pans or zooms."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedWidth(100)
+        self.drawing = None
+        self.setAccessibleName("Field color scale")
+        self.hide()
+
+    def set_drawing(self, drawing):
+        self.drawing = drawing
+        self.setVisible(drawing is not None)
+        if drawing and drawing.legend:
+            unit, limit, _ = drawing.legend
+            suffix = "" if unit == "d" else " " + unit
+            low, high = drawing.data_range
+            self.setToolTip(f"Display scale: 0 – {limit!r}{suffix}\nMinimum: {low!r}{suffix}\nMaximum: {high!r}{suffix}")
+        else:
+            self.setToolTip("")
+        self.update()
+
+    @staticmethod
+    def _title(p, x, y, unit):
+        regular = data_font(13)
+        italic = data_font(13, italic=True)
+        if unit == "d":
+            pieces = (("d", italic, 0),)
+        elif unit == "mm":
+            pieces = (("‖", regular, 0), ("u", italic, 0), ("‖ (mm)", regular, 0))
+        else:
+            pieces = (("σ", italic, 0), ("eq", data_font(10), 3), (f" ({unit})", regular, 0))
+        widths = [QFontMetricsF(font).horizontalAdvance(text) for text, font, _ in pieces]
+        left = x - sum(widths)/2
+        for (text, font, offset), width in zip(pieces, widths):
+            p.setFont(font)
+            p.drawText(QPointF(left, y+offset), text)
+            if text == "σ":
+                p.setPen(QPen(QColor("#252525"), 1.0))
+                wave = QPainterPath(QPointF(left+2, y-9))
+                wave.cubicTo(left+4, y-12, left+6, y-7, left+8, y-10)
+                p.drawPath(wave)
+            left += width
+
+    def paintEvent(self, event):
+        scene = self.drawing
+        if not scene or not scene.legend:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.TextAntialiasing)
+        unit, limit, stops = scene.legend
+        minimum, maximum = scene.data_range
+        overflow = maximum > limit
+        underflow = minimum < 0
+        height = self.height()
+        extra = 38 if overflow or underflow or scene.provisional else 0
+        span = scene.plot_rect(max(1, self.parent().width()-self.width()-4), height-4).height()
+        length = min(320., max(114., span*.66), max(35, height - 72 - extra))
+        ticks, multiplier = scale_ticks(unit, limit, length)
+        top = max(49 if multiplier else 32, (height-length)/2 - 12)
+        top = min(top, height-length-14-extra)
+        bar = QRectF(31.5, round(top)+.5, 14, round(length))
+        gradient = QLinearGradient(bar.bottomLeft(), bar.topLeft())
+        for index, color in enumerate(stops):
+            gradient.setColorAt(index/(len(stops)-1), QColor(*map(int, color)))
+        p.fillRect(bar, gradient)
+        p.setPen(QPen(QColor("#252525"), .9))
+        p.drawRect(bar)
+        self._title(p, bar.center().x(), bar.top() - (32 if multiplier else 13), unit)
+        p.setFont(data_font(12))
+        if multiplier:
+            p.drawText(QRectF(0, bar.top()-26, 77, 17), Qt.AlignCenter, multiplier)
+        for position, label in ticks:
+            y = bar.bottom() - position*bar.height()
+            p.drawLine(QPointF(bar.right(), y), QPointF(bar.right()+4, y))
+            p.drawText(QRectF(bar.right()+9, y-9, self.width()-bar.right()-9, 18),
+                       Qt.AlignLeft | Qt.AlignVCenter, label)
+        for clipped, y, sign, color in ((overflow, bar.top(), -1, stops[-1]),
+                                        (underflow, bar.bottom(), 1, stops[0])):
+            if clipped:
+                p.setBrush(QColor(*map(int, color)))
+                p.drawPolygon(QPolygonF([QPointF(bar.left(), y), QPointF(bar.right(), y),
+                                         QPointF(bar.center().x(), y+sign*6)]))
+        note = []
+        if scene.provisional:
+            note.append("Live scale")
+        if overflow:
+            note.append("Max " + display_value(maximum))
+        if underflow:
+            note.append("Min " + display_value(minimum))
+        p.setFont(data_font(12))
+        p.drawText(QRectF(0, bar.bottom()+11, self.width(), height-bar.bottom()-11),
+                   Qt.AlignTop | Qt.AlignHCenter, "\n".join(note))
 
 
 def file_version(path):
@@ -1187,7 +1388,7 @@ class ImagePreviewWidget(QWidget):
         self.spatial_key = None
         self._loading = False
 
-        layout = QVBoxLayout(self)
+        layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
@@ -1215,6 +1416,8 @@ class ImagePreviewWidget(QWidget):
         self.scroll_area.viewport().installEventFilter(self)
         self.image_label.installEventFilter(self)
         layout.addWidget(self.scroll_area, stretch=1)
+        self.color_scale = ColorScale()
+        layout.addWidget(self.color_scale)
 
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMinimumHeight(100)
@@ -1265,6 +1468,7 @@ class ImagePreviewWidget(QWidget):
         self._loading = False
         self._image_version = None
         self.image_label.drawing = None
+        self.color_scale.set_drawing(None)
         self.image_label.setPixmap(QPixmap())
         self.image_label.setText(placeholder_text)
         self.image_label.adjustSize()
@@ -1274,6 +1478,8 @@ class ImagePreviewWidget(QWidget):
     def show_loading(self, message):
         self.spatial_key = None
         self.image_label.drawing = None
+        self.color_scale.drawing = None
+        self.color_scale.update()
         self._loading = True
         self._last_render_signature = None
         self.image_label.setText(message)
@@ -1290,6 +1496,8 @@ class ImagePreviewWidget(QWidget):
         self._loading = False
         self.image_label.clear()
         self.image_label.drawing = drawing
+        self.color_scale.set_drawing(drawing)
+        self.layout().activate()
         self._render_pixmap()
         self.image_label.update()
 
@@ -1315,6 +1523,8 @@ class ImagePreviewWidget(QWidget):
         keep_view = group is not None and self._image_group == group and self._base_pixmap.size() == pixmap.size()
         self._loading = False
         self.image_label.drawing = None
+        self.color_scale.set_drawing(None)
+        self.layout().activate()
         self._image_version = version
         self._image_group = group
         self._base_pixmap = pixmap
@@ -1444,7 +1654,7 @@ class ImagePreviewWidget(QWidget):
         if self._fixed_fit:
             tooltip = "Fixed fit preview"
         else:
-            key = "⌘" if sys.platform == "darwin" else "Ctrl"
+            key = "Command" if sys.platform == "darwin" else "Ctrl"
             tooltip = f"{key} + wheel to zoom, drag to pan\n{key} + 0 to fit, {key} + 1 for actual size"
         if scale_text is not None:
             tooltip = f"{tooltip}\nCurrent Scale: {scale_text}"
@@ -1529,9 +1739,15 @@ class JuliaDiagnostics:
         hint = ""
         if re.search(r"does not seem to be installed|not found in current path|not found in the current path|"
                      r"package .+? is required but|run .{0,20}pkg\.instantiate", original, re.I):
-            command = shlex.join([JULIA_COMMAND, f"--project={REPO_ROOT}", "-e", "using Pkg; Pkg.instantiate()"])
+            args = [JULIA_COMMAND, f"--project={REPO_ROOT}", "-e", "using Pkg; Pkg.instantiate()"]
+            if sys.platform == "win32":
+                command = "& " + " ".join("'" + arg.replace("'", "''") + "'" for arg in args)
+            else:
+                command = shlex.join(args)
             hint = ("Install the repository dependencies in a terminal using the same Julia depot, "
                     "then retry with JULIA_PROJECT set to this repository.\n\n" + command)
+        if message.startswith("Could not launch Julia.") and not shutil.which(JULIA_COMMAND):
+            hint = "Install Julia 1.12 and add its executable to PATH. Start the GUI again from a new terminal."
         context = [f"Julia project: {project}", f"Julia depot: {depot}"]
         if self.exit_code is not None:
             context.append(f"Exit code: {self.exit_code}")
@@ -1606,7 +1822,7 @@ class _JuliaWorker(QThread):
 
     def run(self):
         mesh = self.run_mode == "mesh"
-        cmd = [JULIA_COMMAND, str(self.script_path), str(self.params_path)]
+        cmd = [shutil.which(JULIA_COMMAND) or JULIA_COMMAND, str(self.script_path), str(self.params_path)]
         if not mesh:
             self.status_update.emit("Preparing simulation…")
         success = False
@@ -1728,16 +1944,24 @@ class BatchJuliaWorker(_JuliaWorker):
         self.status_update.emit(line)
 
 
-class StressHistoryWorker(QThread):
+class FieldRangeWorker(QThread):
+    """Reduce a run's VTU values in the background, across all saved study cases."""
+
+    range_ready = pyqtSignal(object)
     indexed = pyqtSignal(object)
     frame_ready = pyqtSignal(object, int)
     status = pyqtSignal(object, str)
 
-    def __init__(self, manifest, cache_dir, parent=None):
+    def __init__(self, manifest, cache_dir=None, parent=None, *, field="Von Mises", unit="MPa"):
         super().__init__(parent)
+        self.field = field
+        self.unit = unit
+        self.limit = None
+        self.previous = None
         self.case_id = manifest.case_id
         self.run_id = manifest.run_id
-        self.sources = tuple(map(Path, manifest.vtk_paths))
+        self.sources = tuple(dict.fromkeys(map(Path, manifest.vtk_paths)))
+        self.version_key = (id(manifest), id(manifest.vtk_paths), len(manifest.vtk_paths), self.run_id, field, unit)
         self.runtime = Path(manifest.runtime_params_path) if manifest.runtime_params_path else None
         self.cache_dir = cache_dir
         self.selected = len(self.sources) - 1
@@ -1768,26 +1992,43 @@ class StressHistoryWorker(QThread):
         stress = _compute_protocol_von_mises(points, cells, None, mesh, self.young, self.poisson)
         return tri, stress
 
+    def _displacement_max(self):
+        maximum = 0.
+        for i, path in enumerate(self.sources):
+            self._check()
+            values, _ = spatial_values(read_mesh_cached(path), "Displacement")
+            maximum = max(maximum, float(values.max()))
+            if i % 10 == 0:
+                self.status.emit(self, f"Reading displacements   {i + 1}/{len(self.sources)}")
+        return maximum
+
     def _stress_max(self):
         import numpy as np
 
         # Preserve the pooled 98th percentile without retaining every mesh or triangulation.
+        step = 0.2 if self.unit == "GPa" else 200.
+        threshold = 0.01 if self.unit == "GPa" else 10.
         with tempfile.TemporaryFile() as temp:
-            for index in range(len(self.sources)):
-                _, values = self._field(index)
+            for index, source in enumerate(self.sources):
+                self._check()
+                if CASE_DEFINITIONS[self.case_id].protocol_case_name:
+                    _, values = self._field(index)
+                else:
+                    values, _ = spatial_values(read_mesh_cached(source), "Von Mises")
                 values = np.asarray(values, dtype=np.float64)
-                values[np.isfinite(values) & (values > 10.0)].tofile(temp)
+                values[np.isfinite(values) & (values > threshold)].tofile(temp)
                 if index % 10 == 0:
                     self.status.emit(self, f"Reading stress fields   {index + 1}/{len(self.sources)}")
             self._check()
             if not temp.tell():
-                return 200.0
+                return step
             temp.flush()
             data = np.memmap(temp, dtype=np.float64, mode="r+")
             percentile = float(np.percentile(data, 98.0, overwrite_input=True))
             del data
-            return 200.0 * math.ceil(percentile / 200.0)
+            return step * math.ceil(percentile / step)
 
+    @mpl.rc_context(EXPORT_STYLE)
     def _draw(self, index, norm):
         from matplotlib.backends.backend_agg import FigureCanvasAgg
 
@@ -1827,6 +2068,17 @@ class StressHistoryWorker(QThread):
             params = load_runtime_param_map(self.runtime)
             self.young = float(params.get("E", 210000.0))
             self.poisson = float(params.get("nu", 0.3))
+            self.version_map = dict(zip(self.sources, self.versions))
+            if self.previous and self.previous[:2] == (self.version_map, self.runtime_version):
+                self.limit = self.previous[2]
+            else:
+                self.limit = self._displacement_max() if self.field == "Displacement" else self._stress_max()
+                if self._versions() != (self.versions, self.runtime_version):
+                    raise ValueError("Input files changed while reading the field scale. Retry.")
+            self._check()
+            self.range_ready.emit(self)
+            if self.cache_dir is None:
+                return
             key = (self.case_id, self.run_id, self.versions, self.runtime_version, self.young, self.poisson)
             directory = self.cache_dir / hashlib.sha256(repr(key).encode()).hexdigest()[:24]
             directory.mkdir(parents=True, exist_ok=True)
@@ -1835,9 +2087,7 @@ class StressHistoryWorker(QThread):
             pending = {i: None for i, path in enumerate(self.paths) if not path.is_file()}
             if not pending:
                 return
-            norm = mpl.colors.Normalize(0.0, self._stress_max())
-            if self._versions() != (self.versions, self.runtime_version):
-                raise ValueError("Stress inputs changed. Retry to refresh the figures.")
+            norm = mpl.colors.Normalize(0.0, self.limit)
             while pending:
                 self._check()
                 preferred = self.selected
@@ -1998,6 +2248,7 @@ class VisualExportWorker(QThread):
         self.output_dir = output_dir
         self.runtime_params_path = runtime_params_path
 
+    @mpl.rc_context(EXPORT_STYLE)
     def run(self):
         exported_paths: dict[str, str] = {}
         error_message = ""
@@ -2023,17 +2274,16 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Phase-Field Fracture Workbench")
-        screen = QApplication.primaryScreen()
-        area = screen.availableGeometry().size() if screen else QSize(1360, 900)
-        width, height = min(1280, area.width() - 32), min(800, area.height() - 60)
-        self.setMinimumSize(min(1080, width), min(700, height))
-        self.resize(width, height)
+        self._display = None
+        self._fit_screen(QApplication.primaryScreen(), initial=True)
 
         self.worker = None
         self.visual_export_workers: dict[tuple[str, str], VisualExportWorker] = {}
         self._render_worker = None
         self._save_worker = None
         self._stress_job = None
+        self._pending_scale = None
+        self._recheck_range = False
         self._stress_version = None
         self.active_run_mode = None
         self.active_case_id = None
@@ -2107,7 +2357,7 @@ class MainWindow(QMainWindow):
         self._progress_animation.setDuration(110)
         self._progress_animation.setEasingCurve(QEasingCurve.OutCubic)
         self._apply_theme()
-        self.toast_label = self._build_toast_label(self.centralWidget())
+        self.toast_label = self._build_toast_label(self.centralWidget().viewport())
         self._sync_transient_cache_button()
         self._apply_case_params_to_inputs(self.current_case)
         self._apply_case_state_to_ui()
@@ -2200,7 +2450,7 @@ class MainWindow(QMainWindow):
             "visual_export_paths": {},
             "log_lines": deque(maxlen=500),
             "history_selection": {view_name: None for view_name in POSTPROCESS_VIEWS},
-            "history_index": {}, "frame_sources": {},
+            "history_index": {}, "frame_sources": {}, "field_ranges": {}, "stress_sources": {},
             "manifest_path": None,
             "manifest": None,
             "manifest_checked": False,
@@ -2312,7 +2562,9 @@ class MainWindow(QMainWindow):
         self.navigator.setRootIsDecorated(False)
         self.navigator.setMouseTracking(True)
         self.navigator.setItemDelegate(CaseDelegate(self.navigator))
-        self.navigator.setFixedWidth(210)
+        metrics = self.navigator.fontMetrics()
+        longest = max(metrics.horizontalAdvance(c.display_name) for c in CASE_REGISTRY)
+        self.navigator.setFixedWidth(max(210, longest + 42))
         self.navigator.setItemsExpandable(False)
         self.navigator.setAccessibleName("Benchmarks")
         self.navigator.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -2342,7 +2594,7 @@ class MainWindow(QMainWindow):
         self.inspector.addWidget(self.mesh_inspector)
         self.inspector.addWidget(self.compute_inspector)
         self.inspector.addWidget(self.post_inspector)
-        self.inspector.setFixedWidth(332)
+        self.inspector.setFixedWidth(max(332, self.fontMetrics().horizontalAdvance("Displacement ratio") + 188))
         workspace = QHBoxLayout()
         workspace.setContentsMargins(0, 0, 0, 0)
         workspace.setSpacing(0)
@@ -2350,7 +2602,13 @@ class MainWindow(QMainWindow):
         workspace.addWidget(self.tabs, 1)
         workspace.addWidget(self.inspector)
         layout.addLayout(workspace, 1)
-        self.setCentralWidget(root)
+        # Keep the native window inside small work areas; only an undersized workspace scrolls.
+        self.workspace = QScrollArea()
+        self.workspace.setObjectName("Workspace")
+        self.workspace.setWidgetResizable(True)
+        self.workspace.setFrameShape(QScrollArea.NoFrame)
+        self.workspace.setWidget(root)
+        self.setCentralWidget(self.workspace)
 
     def _sync_stages(self):
         for index in range(self.tabs.count()):
@@ -2426,18 +2684,22 @@ class MainWindow(QMainWindow):
         line.setContentsMargins(0, 0, 0, 0)
         line.setSpacing(8)
         label = QLabel(name)
-        label.setFixedWidth(144)
-        if label.fontMetrics().horizontalAdvance(name) > 144:
+        label_width = max(144, label.fontMetrics().horizontalAdvance("Displacement ratio"))
+        label.setFixedWidth(label_width)
+        if label.fontMetrics().horizontalAdvance(name) > label_width:
             label.setWordWrap(True)
             row.setFixedHeight(max(34, 2 * label.fontMetrics().lineSpacing() + 2))
         label.setBuddy(control)
-        control.setAccessibleName(re.sub("<[^>]+>", "", name))
+        control.setAccessibleName(name)
+        if isinstance(control, QLineEdit):
+            control.setFont(data_font())
         line.addWidget(label)
         line.addWidget(control, 1)
         suffix = None
         if unit is not None:
             suffix = QLabel(unit)
             suffix.setObjectName("Unit")
+            suffix.setFont(data_font(12))
             suffix.setFixedWidth(46)
             line.addWidget(suffix)
         rows.addWidget(row)
@@ -2623,6 +2885,9 @@ class MainWindow(QMainWindow):
         self.field_selector.button(0).setChecked(True)
         self.field_selector.buttonClicked[int].connect(self._refresh_compute_live_previews)
         canvas_bar.addWidget(self.field_bar)
+        self.live_scale_hint = self._create_control_label("Live scale")
+        self.live_scale_hint.hide()
+        canvas_bar.addWidget(self.live_scale_hint)
         canvas_bar.addStretch()
         self.compute_mesh = self._create_image_viewer("Finite element mesh")
         self.compute_zoom = self._zoom_tools(self.compute_mesh)
@@ -2642,6 +2907,7 @@ class MainWindow(QMainWindow):
         curve_title = QHBoxLayout()
         curve_title.addWidget(self.curve_toggle_button)
         self.curve_peak = self._create_control_label("")
+        self.curve_peak.setFont(data_font(12))
         curve_title.addWidget(self.curve_peak)
         curve.addLayout(curve_title)
         self.curve_canvas = CurveCanvas()
@@ -2653,6 +2919,7 @@ class MainWindow(QMainWindow):
         self.log_box = QPlainTextEdit()
         self.log_box.setObjectName("LogPanel")
         self.log_box.setReadOnly(True)
+        self.log_box.setFont(log_font())
         self.log_box.setMaximumBlockCount(500)
         self.log_box.setFixedHeight(100)
         self.log_box.hide()
@@ -2730,10 +2997,11 @@ class MainWindow(QMainWindow):
         self.spatial_facts, facts = self._section(form, "Details")
         self.spatial_facts.hide()
         self.fact_values = {}
-        for title in ("Size", "Nodes", "Elements", "Range"):
+        for title in ("Size", "Nodes", "Elements", "Minimum", "Maximum"):
             line = QHBoxLayout()
             line.addWidget(self._create_control_label(title))
             value = QLabel()
+            value.setFont(data_font())
             value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             value.setTextInteractionFlags(Qt.TextSelectableByMouse)
             line.addWidget(value, 1)
@@ -2787,6 +3055,7 @@ class MainWindow(QMainWindow):
         self.postprocess_timeline_slider.valueChanged.connect(self.on_postprocess_timeline_changed)
         self.postprocess_timeline_slider.sliderReleased.connect(self._flush_postprocess_refresh)
         self.postprocess_timeline_value_label = self._create_control_label("")
+        self.postprocess_timeline_value_label.setFont(data_font(12))
         timeline.addWidget(self.postprocess_timeline_slider, 1)
         timeline.addWidget(self.postprocess_timeline_value_label)
         self.postprocess_timeline_stack.hide()
@@ -3728,6 +3997,8 @@ class MainWindow(QMainWindow):
         state = self.case_states[case_id]
         case = CASE_DEFINITIONS[case_id]
         state["history_index"].clear()
+        state["field_ranges"].clear()
+        state["stress_sources"].clear()
         state["manifest_path"] = manifest_path
         state["manifest"] = manifest
         state["manifest_checked"] = True
@@ -3782,10 +4053,10 @@ class MainWindow(QMainWindow):
         manifest = state["manifest"]
         views = ["Mesh", "Damage"]
         has_displacement = bool(state["latest_displacement_path"]) or bool(manifest and manifest.displacement_paths)
-        if case.result_profile.startswith("protocol_") or has_displacement:
+        if case.protocol_case_name or has_displacement or (manifest and manifest.vtk_paths):
             views.append("Displacement")
         has_von_mises = bool(state["latest_von_mises_path"]) or bool(manifest and manifest.von_mises_paths)
-        if case.result_profile.startswith("protocol_") and (has_von_mises or bool(manifest and manifest.vtk_paths)):
+        if has_von_mises or (manifest and manifest.vtk_paths):
             views.append("Von Mises")
         if len(case.curve_columns) == 2:
             views.append("Curve")
@@ -3917,6 +4188,7 @@ class MainWindow(QMainWindow):
             return []
         x_column, y_column = case.comparison_curve_columns
         series = []
+        order = {key: index for index, key in enumerate(self.case_states[case_id]["saved_studies"])}
         for path in self._comparison_curve_paths(case_id):
             x_values, y_values = self._load_xy_from_csv(path, x_column, y_column)
             if not x_values or not y_values:
@@ -3926,9 +4198,10 @@ class MainWindow(QMainWindow):
                     "x": x_values,
                     "y": y_values,
                     "label": self._series_label_for_path(case_id, path),
+                    "style_index": order.get(path.parent.name, len(series)),
                 }
             )
-        return series
+        return sorted(series, key=lambda item: item["style_index"])
 
     def _populate_summary_table(self, csv_path: Path | None):
         self.postprocess_table.clear()
@@ -3962,6 +4235,7 @@ class MainWindow(QMainWindow):
                 item.setToolTip(f"{key}: {value}")
                 if key not in ("case_tag", "case_label", "label"):
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    item.setFont(data_font(12))
                 self.postprocess_table.setItem(row_index, column_index, item)
 
     def _active_field_keys(self, case_id: str):
@@ -4318,8 +4592,20 @@ class MainWindow(QMainWindow):
         if field == "Damage":
             limit = 1.
         stress_unit = "GPa" if self.current_category == "elastic_fatigue" else "MPa"
-        key = (version, field, palette, limit, 1800, stress_unit)
         state = self._current_state()
+        material = None
+        if field in ("Displacement", "Von Mises") and state["manifest"] and state["manifest"].vtk_paths:
+            unit = "mm" if field == "Displacement" else stress_unit
+            scale = self._group_scale(version, field, unit)
+            if scale is None:
+                self._pending_scale = (viewer, source, field, fallback)
+                viewer.show_loading("Reading shared color scale…")
+                return
+            limit, material = scale
+        elif field == "Von Mises" and self._current_case_def().protocol_case_name:
+            params = state["saved_params"]
+            material = (float(params.get("E", 210000)), float(params.get("nu", .3)))
+        key = (version, field, palette, limit, 1800, stress_unit, material)
         group = (self.current_case, state["run_id"], state["study_key"], field)
         if viewer.spatial_key == (key, group) and (viewer.has_image() or viewer._loading):
             return
@@ -4329,7 +4615,7 @@ class MainWindow(QMainWindow):
             self._layer_meta.move_to_end(key)
             viewer.spatial_key = (key, group)
             layer = (pixmap, *self._layer_meta[key])
-            viewer.show_spatial(SpatialDrawing(geometry, layer), (group, layer[1]), version)
+            viewer.show_spatial(SpatialDrawing(geometry, layer), (group[:3], layer[1]), version)
             self._spatial_metadata(viewer, key)
             return
         viewer.show_loading("Reading mesh…" if field == "Mesh" else "Reading field…")
@@ -4339,6 +4625,8 @@ class MainWindow(QMainWindow):
 
     def _spatial_metadata(self, viewer, key):
         drawing = viewer.image_label.drawing
+        drawing.provisional = key[1] in ("Displacement", "Von Mises") and key[3] is None
+        viewer.color_scale.update()
         if viewer is self.compute_mesh and key[1] == "Damage" and drawing.has_stress:
             self._available_stress = key[0]
             self.field_bar.show()
@@ -4381,7 +4669,7 @@ class MainWindow(QMainWindow):
                 self._layer_meta.popitem(last=False)
             if current and viewer.isVisible():
                 drawing = SpatialDrawing(worker.geometry, (pixmap, *self._layer_meta[key]))
-                viewer.show_spatial(drawing, (group, worker.bounds), version)
+                viewer.show_spatial(drawing, (group[:3], worker.bounds), version)
                 self._spatial_metadata(viewer, key)
         elif current:
             viewer.set_image(fallback, "This file has no compatible spatial data.")
@@ -4419,6 +4707,9 @@ class MainWindow(QMainWindow):
         if path.suffix.lower() == ".vtu":
             return path
         sources = self._current_state()["frame_sources"]
+        generated = self._current_state()["stress_sources"].get(path)
+        if generated:
+            return generated
         protocol = self._current_case_def().protocol_case_name
         if sources and protocol:
             match = re.fullmatch(rf"(?:snap|u_mag|von_mises)_{protocol}_(\d+)", path.stem)
@@ -4453,6 +4744,12 @@ class MainWindow(QMainWindow):
             self.field_selector.button(index).setChecked(True)
         self.field_bar.setVisible(bool(damage and stress))
         self.compute_view_title.setVisible(not (damage and stress))
+        self.live_scale_hint.setVisible(index == 1 and bool(stress) and self.active_run_mode == "compute")
+        if self._pending_scale and self._pending_scale[0] is self.compute_mesh:
+            if not index or not stress:
+                self._cancel_stress_job()
+            else:
+                self._pending_scale = None
         if choices[index]:
             field = ("Damage", "Von Mises")[index]
             self.compute_view_title.setText(("Damage", "Equivalent stress")[index])
@@ -4548,6 +4845,10 @@ class MainWindow(QMainWindow):
             else:
                 viewer.set_image(path, placeholder)
             return
+        if self._pending_scale and self._pending_scale[0] is viewer:
+            self._pending_scale = None
+        if view_name == "Von Mises" and self._stress_job and self._stress_job.cache_dir and path:
+            self._stress_job.selected = self.history_combo.currentIndex()
         if path and view_name in ("Damage", "Displacement", "Von Mises"):
             source = self._frame_source(path)
             if source:
@@ -4657,15 +4958,71 @@ class MainWindow(QMainWindow):
             return None
         return Path(run_dir_value) / "postprocess_cache" / "effective_von_mises"
 
+    def _group_scale(self, version, field, unit):
+        state = self._current_state()
+        manifest = state["manifest"]
+        key = (id(manifest), id(manifest.vtk_paths), len(manifest.vtk_paths), manifest.run_id, field, unit)
+        cached = state["field_ranges"].get(field)
+        if not self._recheck_range and cached and cached[0] == key:
+            _, (versions, runtime, limit, material) = cached
+            params = Path(manifest.runtime_params_path) if manifest.runtime_params_path else None
+            if (versions.get(version[0]) == version
+                    and (file_version(params) if params else None) == runtime):
+                return limit, material
+        if self._stress_job and self._stress_job.version_key == key:
+            return None
+        self._cancel_stress_job()
+        worker = FieldRangeWorker(manifest, parent=self, field=field, unit=unit)
+        self._start_range_job(worker)
+        return None
+
+    def _start_range_job(self, worker):
+        state = self._current_state()
+        previous = state["field_ranges"].get(worker.field)
+        if previous and previous[0] == worker.version_key:
+            worker.previous = previous[1]
+        self._stress_job = worker
+        self.stress_action.setText("Cancel")
+        self.stress_action.show()
+        self.stress_status.show()
+        self._stress_status_changed(worker, "Reading shared color scale…")
+        worker.range_ready.connect(self._range_ready)
+        worker.status.connect(self._stress_status_changed)
+        self._start_next_render()
+
+    def _range_ready(self, worker):
+        if worker is not self._stress_job or self._closing:
+            return
+        state = self._current_state()
+        if id(state["manifest"]) != worker.version_key[0] or state["run_id"] != worker.run_id:
+            self._cancel_stress_job()
+            return
+        self._recheck_range = False
+        material = None
+        if worker.field == "Von Mises" and self._current_case_def().protocol_case_name:
+            # Legacy displacement-only frames must use the same parameters as the shared scale.
+            material = (worker.young, worker.poisson)
+        state["field_ranges"][worker.field] = (
+            worker.version_key, (worker.version_map, worker.runtime_version, worker.limit, material)
+        )
+        pending, self._pending_scale = self._pending_scale, None
+        if pending and pending[0].isVisible():
+            viewer, path, field, fallback = pending
+            if path not in worker.version_map:
+                viewer.set_image(fallback, "Frame no longer belongs to this run.")
+            else:
+                self._show_spatial(viewer, path, field, fallback)
+
     def _cancel_stress_job(self):
+        self._pending_scale = None
         worker, self._stress_job = self._stress_job, None
         if worker:
-            self.case_states[worker.case_id]["history_index"].pop("Von Mises", None)
+            self.case_states[worker.case_id]["history_index"].pop(worker.field, None)
             if self._render_worker is worker:
                 worker.requestInterruption()
             else:
                 worker.deleteLater()
-            self._dirty_views.add("post")
+            self._dirty_views.update(("fields", "post"))
             self._update_save_button()
         self.stress_status.hide()
         self.stress_action.hide()
@@ -4675,7 +5032,7 @@ class MainWindow(QMainWindow):
             self._cancel_stress_job()
             self._stress_failure("Rendering cancelled")
         else:
-            self._current_state()["history_index"].pop("Von Mises", None)
+            self._current_state()["history_index"].pop(self._current_postprocess_view(), None)
             self.refresh_postprocess_view(False)
 
     def _stress_failure(self, message):
@@ -4686,7 +5043,7 @@ class MainWindow(QMainWindow):
         self.stress_status.setText(message)
         self.stress_status.setToolTip(message)
         self.stress_status.show()
-        self.postprocess_label.clear_image("Stress history unavailable")
+        self.postprocess_label.clear_image("Shared scale unavailable")
         self.post_zoom.hide()
         self.postprocess_timeline_stack.hide()
         self.postprocess_detail_label.clear()
@@ -4701,50 +5058,56 @@ class MainWindow(QMainWindow):
             return
         state = self._current_state()
         self._stress_version = (worker.versions, worker.runtime, worker.runtime_version)
+        state["stress_sources"] = dict(zip(worker.paths, worker.sources))
         state["history_index"].pop("Von Mises", None)
         state["history_selection"]["Von Mises"] = str(worker.paths[worker.selected])
         self.refresh_postprocess_view(False)
 
     def _stress_frame_ready(self, worker, index):
-        if worker is self._stress_job and self.history_combo.currentIndex() == index:
+        if worker is self._stress_job and self.history_combo.currentIndex() == index and not self.postprocess_label.spatial_key:
             self.refresh_postprocess_view(False)
 
     def _stress_finished(self, worker):
         self._stress_job = None
         if worker.error:
-            self._current_state()["history_index"].pop("Von Mises", None)
-            self._stress_failure(worker.error)
+            state = self._current_state()
+            state["history_index"].pop(worker.field, None)
+            state["field_ranges"].pop(worker.field, None)
+            self._pending_scale = None
+            if self.tabs.currentIndex() == self.compute_tab_index:
+                self.compute_mesh.clear_image("Shared scale unavailable")
+                self.compute_mesh.setToolTip(worker.error)
+                self.stress_status.hide()
+                self.stress_action.hide()
+            else:
+                self._stress_failure(worker.error)
         else:
             self.stress_status.hide()
             self.stress_action.hide()
-            if self.postprocess_label._loading and not self._frame_reader:
+            if worker.cache_dir and self.postprocess_label._loading and not self.postprocess_label.spatial_key:
                 self.refresh_postprocess_view(False)
 
     def _ensure_von_mises_history(self, case_id: str):
         state = self.case_states[case_id]
         manifest = state["manifest"]
         cache_dir = self._von_mises_cache_dir(case_id)
-        if not cache_dir or not manifest or not manifest.vtk_paths or self._closing:
+        if not manifest or not manifest.vtk_paths or self._closing:
             return []
+        if not cache_dir:
+            return [Path(p) for p in dedupe_existing_paths(manifest.vtk_paths)]
         if case_id != self.current_case or not CASE_DEFINITIONS[case_id].result_profile.startswith("protocol_"):
             return []
         if self._stress_job:
             return self._stress_job.paths
-        worker = StressHistoryWorker(manifest, cache_dir, self)
+        worker = FieldRangeWorker(manifest, cache_dir, self)
         selected = state["history_selection"].get("Von Mises")
         if selected:
             worker.selected = next((i for i, path in enumerate(worker.sources)
                                     if Path(selected).stem == "von_mises_" + path.stem), worker.selected)
-        self._stress_job = worker
         self._stress_version = None
-        self.stress_action.setText("Cancel")
-        self.stress_action.show()
-        self.stress_status.show()
-        self._stress_status_changed(worker, "Preparing stress history…")
         worker.indexed.connect(self._stress_indexed)
         worker.frame_ready.connect(self._stress_frame_ready)
-        worker.status.connect(self._stress_status_changed)
-        self._start_next_render()
+        self._start_range_job(worker)
         return []
 
     def _history_paths_for_case(self, case_id: str, view_name: str):
@@ -4776,7 +5139,8 @@ class MainWindow(QMainWindow):
             if view_name == "Von Mises":
                 if found and (len(found) == len(paths) or not manifest.vtk_paths):
                     return found
-                return self._ensure_von_mises_history(case_id)
+                if CASE_DEFINITIONS[case_id].protocol_case_name:
+                    return self._ensure_von_mises_history(case_id)
             if found:
                 return found
             # Read the actual stored frames when the run did not produce PNGs.
@@ -4812,12 +5176,17 @@ class MainWindow(QMainWindow):
             if drawing.data_range:
                 low, high = drawing.data_range
                 suffix = "" if drawing.legend[0] == "d" else " " + drawing.legend[0]
-                values["Range"] = f"{low:.4g} – {high:.4g}{suffix}"
+                values["Minimum"] = display_value(low) + suffix
+                values["Maximum"] = display_value(high) + suffix
             for title, (label, value) in self.fact_values.items():
                 label.setVisible(title in values)
                 value.setVisible(title in values)
                 value.setText(values.get(title, ""))
-                value.setToolTip(str(path))
+                if drawing.data_range and title in ("Minimum", "Maximum"):
+                    raw = low if title == "Minimum" else high
+                    value.setToolTip(f"{raw!r}{suffix}\n{path}")
+                else:
+                    value.setToolTip(str(path))
         self.result_metadata.setText(meta)
         self.result_metadata.setVisible(bool(meta))
         self.result_metadata.setToolTip(str(path or ""))
@@ -4858,7 +5227,9 @@ class MainWindow(QMainWindow):
         if not self._inputs_changed():
             self.curve_canvas.set_curve_kind(kind)
             if state["curve_x"] or self.curve_canvas.axes.lines:
-                self.curve_canvas.update_curve(state["curve_x"], state["curve_y"])
+                studies = list(state["saved_studies"])
+                style = studies.index(state["study_key"]) if state["study_key"] in studies else 0
+                self.curve_canvas.update_curve(state["curve_x"], state["curve_y"], style)
             if state["curve_y"]:
                 unit = "kN" if kind == "force_displacement" else "mm"
                 self.curve_peak.setText(f"Peak {max(state['curve_y']):.5g} {unit}")
@@ -5023,7 +5394,10 @@ class MainWindow(QMainWindow):
             return
         self._cancel_stress_job()
         self._stress_version = None
-        self._current_state()["history_index"].pop(self._current_postprocess_view(), None)
+        view = self._current_postprocess_view()
+        # Revalidate other frames on entry. Scrubbing only checks the selected source.
+        self._recheck_range = view in ("Displacement", "Von Mises")
+        self._current_state()["history_index"].pop(view, None)
         self.refresh_postprocess_view(prefer_latest=False, debounce=False)
 
     def on_history_changed(self, _index: int):
@@ -5280,6 +5654,8 @@ class MainWindow(QMainWindow):
         state["saved_studies"].clear()
         state["saved_params"].clear()
         state["frame_sources"] = {}
+        state["field_ranges"].clear()
+        state["stress_sources"].clear()
         state["manifest"] = None
         state["manifest_path"] = None
         state["run_id"] = None
@@ -5565,16 +5941,54 @@ class MainWindow(QMainWindow):
             purge_transient_gui_results()
         super().closeEvent(event)
 
+    def _fit_screen(self, screen, initial=False):
+        size = screen.availableGeometry().size() if screen else QSize(1360, 900)
+        width, height = max(1, size.width() - 32), max(1, size.height() - 60)
+        self.setMinimumSize(min(1080, width), min(700, height))
+        if initial:
+            self.resize(min(1280, width), min(800, height))
+        elif not self.isMaximized() and not self.isFullScreen():
+            self.resize(min(self.width(), width), min(self.height(), height))
+
+    def _display_changed(self, screen):
+        initial = self._display is None
+        if self._display is not None:
+            try:
+                self._display.logicalDotsPerInchChanged.disconnect(self._refresh_dpi)
+                self._display.availableGeometryChanged.disconnect(self._refresh_dpi)
+            except (RuntimeError, TypeError):
+                pass
+        self._display = screen
+        if screen:
+            screen.logicalDotsPerInchChanged.connect(self._refresh_dpi)
+            screen.availableGeometryChanged.connect(self._refresh_dpi)
+        if not initial and self.isVisible():
+            self._refresh_dpi()
+
+    def _refresh_dpi(self, *_):
+        self._fit_screen(self._display)
+        for viewer in self._viewers:
+            viewer._last_render_signature = None
+            if viewer.isVisible():
+                viewer._schedule_render_pixmap()
+
     def showEvent(self, event):
         super().showEvent(event)
+        handle = self.windowHandle()
+        if handle and self._display is None:
+            handle.screenChanged.connect(self._display_changed)
+            self._display_changed(handle.screen())
         self._position_toast()
 
     def on_tab_changed(self, index: int):
         if index != self.compute_tab_index:
             self._curve_refresh_timer.stop()
             self._set_progress_value(self._current_state()["progress"], animate=False)
-        if index != self.post_tab_index:
+        if self._stress_job:
             self._cancel_stress_job()
+        if index != self.post_tab_index:
+            self.stress_status.hide()
+            self.stress_action.hide()
             if self._pending_postprocess_refresh is not None or self.postprocess_label._loading:
                 self._dirty_views.add("post")
             self._cancel_frame_request()
@@ -5593,7 +6007,17 @@ class MainWindow(QMainWindow):
         self._sync_current_page()
 
 
+def configure_qt():
+    """Use logical coordinates and leave explicit Qt scaling preferences intact."""
+    if "QT_ENABLE_HIGHDPI_SCALING" not in os.environ:
+        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
+    if "QT_SCALE_FACTOR_ROUNDING_POLICY" not in os.environ:
+        QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+
+
 def main():
+    configure_qt()
     if not load_transient_cache_preference():
         purge_transient_gui_results()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -5601,6 +6025,8 @@ def main():
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     app = QApplication(sys.argv)
     app_font = QFontDatabase.systemFont(QFontDatabase.GeneralFont)
+    if sys.platform != "darwin":
+        app_font.setFamilies([app_font.family(), data_family(), "DejaVu Sans"])
     app_font.setPixelSize(APP_FONT_SIZE)
     app.setFont(app_font)
     window = MainWindow()

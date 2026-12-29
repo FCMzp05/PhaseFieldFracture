@@ -1,0 +1,5 @@
+# Desktop GUI, live previews and the integrated figure exporters.
+PyQt5>=5.15.9,<6
+matplotlib>=3.7,<4
+meshio>=5.3.5,<6
+numpy>=1.23.5,<3

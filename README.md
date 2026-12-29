@@ -27,11 +27,16 @@ Eight plane-strain benchmarks cover crack initiation and growth under monotonic 
 
 ## Installation
 
-Install Julia 1.12 separately and make sure `julia` is on your `PATH`. Run the following commands to install the dependencies listed in [Project.toml](Project.toml).
+Clone the repository and run the commands below from its root.
 
 ```bash
 git clone https://github.com/FCMzp05/PhaseFieldFracture.git
 cd PhaseFieldFracture
+```
+
+To open the workbench or inspect existing results, follow the [desktop GUI setup](#desktop-gui). Generating meshes and solving the benchmarks require a separate [Julia 1.12 installation](https://julialang.org/install/), as specified in [Project.toml](Project.toml). Make sure the terminal can find `julia` on `PATH`, then initialize the Julia project once.
+
+```bash
 julia --project=. -e "using Pkg; Pkg.instantiate()"
 ```
 
@@ -105,9 +110,31 @@ julia --project=. BenchmarkCases_Organized/PlasticFatigue/PlasticFatigue_SENT.jl
 
 ## Desktop GUI
 
-The [PyQt5 application](gui/gui_main.py) uses Matplotlib to display meshes, fields and curves for all [eight cases](gui/case_registry.py). Complete the Julia installation first.
+Use a 64-bit Python 3.12 environment for the [PyQt5 workbench](gui/gui_main.py). The [GUI requirements](requirements-gui.txt) cover the interface, live previews and integrated exporters. The standalone scripts in `visual/` that use SciPy or pandas need those two packages as well.
 
-**Linux** · Use the supplied [Conda environment](environment.yml).
+### Windows PowerShell
+
+With the [Python launcher](https://docs.python.org/3.12/using/windows.html#python-launcher-for-windows) installed, run these commands from the repository root. They use the virtual environment's executable directly, so no activation script or execution policy change is needed.
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-gui.txt
+.\.venv\Scripts\python.exe gui\gui_main.py
+```
+
+If Python 3.12 is on `PATH` without the launcher, use `python -m venv .venv` for the first command. Before generating a mesh, check `Get-Command julia` in the same PowerShell session.
+
+### Linux and macOS
+
+Use [venv](https://docs.python.org/3.12/library/venv.html) with a desktop session. Substitute `python3.12` for `python3` if needed.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-gui.txt
+.venv/bin/python gui/gui_main.py
+```
+
+Linux users can also create the [Conda environment](environment.yml), which includes the standalone plotting dependencies.
 
 ```bash
 conda env create -f environment.yml
@@ -115,20 +142,19 @@ conda activate gui_envs
 python gui/gui_main.py
 ```
 
-**macOS** · Install the GUI dependencies in a Python virtual environment.
+On Linux, Qt 5's X11 backend requires [XCB and its runtime libraries](https://doc.qt.io/qt-5/linux-requirements.html). On Wayland, use a compatible Qt platform plugin or XWayland. If Qt cannot load `xcb`, run `QT_DEBUG_PLUGINS=1 .venv/bin/python gui/gui_main.py` from the desktop terminal. Check the [plugin diagnostics](https://doc.qt.io/qt-5/deployment-plugins.html) for missing shared libraries and install the corresponding packages from your distribution. For Conda, use the activated environment's `python`.
 
-```bash
-python -m pip install PyQt5 matplotlib meshio numpy scipy pandas
-python gui/gui_main.py
-```
+### Workflow
 
-1. **Mesh** — Select a case, inspect the specimen dimensions and generate the mesh.
-2. **Compute** — Choose **Preview** for a shorter loading history or **Full** for the benchmark defaults. For elastic fracture, select one energy split per run.
-3. **Post-process** — Browse saved fields, inspect curves and compare parameter scans.
+1. **Mesh** — Select a specimen, review the dimensions and generate the mesh.
+2. **Compute** — Choose **Preview** for a short run or **Full** for the benchmark settings. Select one energy split per elastic fracture run.
+3. **Post-Process** — Browse fields, move through frames and compare studies. Use **Save Results** to copy the run to another folder.
 
-Each run stores its inputs and results in `gui/gui_results/runs/<case_id>/<run_id>/`. The files `runtime_params.json` and `manifest.json` record the settings and output paths. Export results you want to keep before disabling **Keep Temp Cache**.
+The settings menu switches between dimensions, coordinates and an unannotated view. Use **Fit** to reset the view, or zoom with Ctrl and the mouse wheel (Command on macOS).
 
-The GUI defaults to the repository project and two Julia threads. Set `JULIA_PROJECT`, `JULIA_DEPOT_PATH` or `JULIA_NUM_THREADS` to customize the Julia environment.
+Each run stores inputs and results in `gui/gui_results/runs/<case_id>/<run_id>/`. The files `runtime_params.json` and `manifest.json` record the settings and output paths. Save any runs you want to retain before turning off **Keep previous results**.
+
+The GUI defaults to the repository project and two Julia threads. Set `JULIA_PROJECT`, `JULIA_DEPOT_PATH` or `JULIA_NUM_THREADS` to customize the Julia environment. After changing `PATH`, restart the GUI from a terminal that can find Julia.
 
 ## Output files
 

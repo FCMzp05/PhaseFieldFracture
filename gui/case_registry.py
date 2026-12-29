@@ -483,7 +483,7 @@ def first_case_for_category(category_id: str) -> CaseDefinition:
     ready_cases = [case for case in cases if case.is_ready]
     return ready_cases[0] if ready_cases else cases[0]
 CURVE_AXIS_LABELS: Mapping[str, Tuple[str, str]] = {
-    "force_displacement": ("u (mm)", "F (kN)"),
-    "crack_growth": ("N", "Δa (mm)"),
-    "cycle_gap": ("N", "Gap (mm)"),
+    "force_displacement": ("$u$ (mm)", "$F$ (kN)"),
+    "crack_growth": ("$N$ (cycles)", "$Δa$ (mm)"),
+    "cycle_gap": ("$N$ (cycles)", "Gap (mm)"),
 }
