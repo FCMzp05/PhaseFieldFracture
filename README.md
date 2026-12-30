@@ -147,3 +147,7 @@ If you use PhaseFieldFracture in your research, please cite the [paper](https://
   doi     = {10.1016/j.advengsoft.2026.104222}
 }
 ```
+
+## License
+
+PhaseFieldFracture is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
