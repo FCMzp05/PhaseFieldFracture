@@ -1,6 +1,6 @@
-<h1 align="center">From Brittle Fracture to Elastoplastic Fatigue</h1>
+<h1 align="center">From brittle fracture to elastoplastic fatigue: An open-source phase field framework in Julia</h1>
 
-<p align="center"><strong>An open-source phase-field framework in Julia</strong></p>
+PhaseFieldFracture uses Gridap to simulate crack initiation and growth in elastic and elastoplastic solids under monotonic and cyclic loading. You can run eight benchmarks in the desktop workbench or directly from Julia scripts.
 
 <p align="center">
   <a href="https://doi.org/10.1016/j.advengsoft.2026.104222">Paper</a> |
@@ -24,8 +24,6 @@ https://github.com/user-attachments/assets/4e81a2df-aa5b-4fd9-9d43-6c5248382d15
 </p>
 
 ## Overview
-
-PhaseFieldFracture uses Julia and Gridap to simulate crack initiation and growth under monotonic and cyclic loading. Eight benchmarks cover brittle fracture, ductile fracture, elastic fatigue and elastoplastic fatigue.
 
 ![Geometry, mesh, damage field and force–displacement response for the double-notch specimen](docs/assets/workflow.svg)
 
