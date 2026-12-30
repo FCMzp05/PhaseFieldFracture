@@ -331,11 +331,12 @@ function create_mesh(case_dir::String, geom::GeometryCase)
     gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
     gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
     field = gmsh.model.mesh.field
+    # A nested MathEval field can stall Gmsh during boundary integration.
+    # Inline the signed gap so that sizing requires a single field evaluation.
+    gap = "(" * refinement_gap(bl_radius, tr_radius) * ")"
     field.add("MathEval", 1)
-    field.setString(1, "F", refinement_gap(bl_radius, tr_radius))
-    field.add("MathEval", 2)
-    field.setString(2, "F", graded_size("F1", h_fine, h_coarse))
-    field.setAsBackgroundMesh(2)
+    field.setString(1, "F", graded_size(gap, h_fine, h_coarse))
+    field.setAsBackgroundMesh(1)
 
     gmsh.model.mesh.generate(2)
 

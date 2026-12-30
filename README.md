@@ -25,7 +25,9 @@ https://github.com/user-attachments/assets/4e81a2df-aa5b-4fd9-9d43-6c5248382d15
 
 ## Overview
 
-![Geometry, mesh, damage field and force–displacement response for the double-notch specimen](docs/assets/workflow.svg)
+![Double-notch specimen, mesh, damage field and top reaction versus displacement](docs/assets/workflow.svg)
+
+The [double-notch example](docs/benchmarks.md#double-notch) uses a 0.15 mm demonstration mesh and 24 load steps. The default fine mesh size is 0.01 mm.
 
 ## Quick start
 

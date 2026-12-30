@@ -14,7 +14,7 @@ The [gallery](../README.md#benchmarks) preserves each specimen’s aspect ratio 
 | :-- | :-- | :-- |
 | SENT Tension | Top displacement 0.008 mm | Spectral split |
 | SENS Shear | Horizontal displacement 0.020 mm | Spectral split |
-| Double notch | Step 24 | Top displacement 0.40 mm, left-to-top displacement ratio 0.70 |
+| Double notch | Step 24 | Top displacement 0.40 mm, left-to-top displacement ratio 0.70, demonstration mesh with `h_fine = 0.15` mm |
 | Flat grooved | Step 95, top displacement 0.190 mm | H/E = 0.10, displacement increment 0.002 mm, preview mesh with `h_fine = 0.25` mm |
 | Three-point bending | Cycle 1,500 | Peak displacement 0.0125 mm, R = 0, `hf = 0.006` mm, `hfc = 0.0003` mm at the notch tip |
 | Offset notches | Cycle 217, aligned | Both tips start at y = 25 mm. Peak displacement 0.05 mm, R = 0.10, `h_band = 0.05` mm |
@@ -87,6 +87,8 @@ The 10 × 10 mm plate has notch radii of 2.5 mm and 2.0 mm. The default fine mes
 The fine region extends 2 mm from each notch arc. Along the ligament, the half-width tapers from 2.05 mm near the roots to 1.30 mm at midspan. The taper starts 2.3 mm from the nearer root and ends at 3.7 mm. Outside this region the default target size increases to 0.025, 0.06, 0.15 and 0.45 mm at offsets of 0.3, 0.8, 1.5 and 3 mm.
 
 Within each scan, cases with matching radii and mesh sizes reuse the mesh and preview. Each case retains its own files and starts with independent material and damage states.
+
+The workflow diagram and gallery use the same 24-step demonstration with 6,438 triangles. The response curve shows the vertical reaction at the top edge (`F_kN`). The column `F_generalized_kN` also accounts for the work of the horizontal load.
 
 In `results_PlasticFracture_DoubleNotched/`, `paper/` and `load_bias/` correspond to displacement ratios of 1.00 and 0.70. Each folder contains `force_displacement.csv`, while `scan_summary.csv` compares both studies.
 
