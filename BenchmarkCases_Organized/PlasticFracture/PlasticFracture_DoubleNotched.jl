@@ -244,6 +244,27 @@ function return_mapping!(
     return g_d * SymTensorValue{2,Float64}(σ11_new, σ12_new, σ22_new), SSE
 end
 
+# Coordinates are in mm. The two quarter circles and the finite ligament
+# share a size field, independent of the applied displacement ratio.
+function refinement_gap(bl, tr)
+    # Signed distance along the diagonal from the nearer ligament endpoint.
+    t = "Min((x+y)/Sqrt(2)-$bl,($W-x+$H_specimen-y)/Sqrt(2)-$tr)"
+    half_width = "(2.05-0.75*Min(1,Max(0,($t-2.3)/1.4)))"
+    diagonal = "Sqrt((x-y)^2/2+Max(0,-($t))^2)"
+    arcs = "Min(Sqrt(x^2+y^2)-$bl,Sqrt(($W-x)^2+($H_specimen-y)^2)-$tr)"
+    return "Min($arcs-2.0,$diagonal-$half_width)"
+end
+
+function graded_size(gap, fine, coarse)
+    0 < fine <= coarse || error("Expected 0 < h_fine ≤ h_coarse")
+    # Piecewise linear growth from the edge of the fine region. Scale the
+    # intermediate sizes with the user's limits (0.01 to 0.45 by default).
+    ramp(a, b) = "Min(1,Max(0,($gap-$a)/$(b-a)))"
+    growth = "0.015*$(ramp(0.0,0.3))+0.035*$(ramp(0.3,0.8))+" *
+             "0.09*$(ramp(0.8,1.5))+0.30*$(ramp(1.5,3.0))"
+    return "$fine+$(coarse-fine)*($growth)/0.44"
+end
+
 function create_mesh(case_dir::String, geom::GeometryCase)
     bl_radius = geom.bl_radius
     tr_radius = geom.tr_radius
@@ -272,13 +293,6 @@ function create_mesh(case_dir::String, geom::GeometryCase)
     gmsh.model.geo.addPoint(BL_NOTCH_CX, BL_NOTCH_CY, 0.0, h_fine, pt); p_CBL = pt; pt += 1
     gmsh.model.geo.addPoint(TR_NOTCH_CX, TR_NOTCH_CY, 0.0, h_fine, pt); p_CTR = pt; pt += 1
 
-    bl_root_x = bl_radius / sqrt(2.0)
-    bl_root_y = bl_radius / sqrt(2.0)
-    tr_root_x = W - tr_radius / sqrt(2.0)
-    tr_root_y = H_specimen - tr_radius / sqrt(2.0)
-    gmsh.model.geo.addPoint(bl_root_x, bl_root_y, 0.0, h_fine, pt); p_diag_start = pt; pt += 1
-    gmsh.model.geo.addPoint(tr_root_x, tr_root_y, 0.0, h_fine, pt); p_diag_end = pt; pt += 1
-
     line = 1
     gmsh.model.geo.addLine(p_BB, p_BR, line); line_bottom = line; line += 1
     gmsh.model.geo.addLine(p_BR, p_RR, line); line_right = line; line += 1
@@ -286,7 +300,6 @@ function create_mesh(case_dir::String, geom::GeometryCase)
     gmsh.model.geo.addLine(p_TT, p_TL, line); line_top = line; line += 1
     gmsh.model.geo.addLine(p_TL, p_LL, line); line_left = line; line += 1
     gmsh.model.geo.addCircleArc(p_LL, p_CBL, p_BB, line); line_arc_bl = line; line += 1
-    gmsh.model.geo.addLine(p_diag_start, p_diag_end, line); line_diag = line; line += 1
 
     gmsh.model.geo.addCurveLoop([
         line_bottom,
@@ -313,18 +326,16 @@ function create_mesh(case_dir::String, geom::GeometryCase)
     gmsh.model.addPhysicalGroup(0, [p_TL], 5)
     gmsh.model.setPhysicalName(0, 5, "loaded_corner")
 
-    gmsh.model.mesh.field.add("Distance", 1)
-    gmsh.model.mesh.field.setNumbers(1, "CurvesList", [line_diag, line_arc_bl, line_arc_tr])
-    gmsh.model.mesh.field.setNumber(1, "Sampling", 160)
-
-    gmsh.model.mesh.field.add("Threshold", 2)
-    gmsh.model.mesh.field.setNumber(2, "InField", 1)
-    gmsh.model.mesh.field.setNumber(2, "LcMin", h_fine)
-    gmsh.model.mesh.field.setNumber(2, "LcMax", h_coarse)
-    gmsh.model.mesh.field.setNumber(2, "DistMin", 2.00)
-    gmsh.model.mesh.field.setNumber(2, "DistMax", 9.00)
-
-    gmsh.model.mesh.field.setAsBackgroundMesh(2)
+    # The background field controls both the boundary and the interior.
+    gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+    gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+    gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+    field = gmsh.model.mesh.field
+    field.add("MathEval", 1)
+    field.setString(1, "F", refinement_gap(bl_radius, tr_radius))
+    field.add("MathEval", 2)
+    field.setString(2, "F", graded_size("F1", h_fine, h_coarse))
+    field.setAsBackgroundMesh(2)
 
     gmsh.model.mesh.generate(2)
 
@@ -447,15 +458,35 @@ function plot_force_displacement(u_hist, f_hist, output_dir)
     closeall()
 end
 
-function run_case(geom::GeometryCase)
-    case_tag = geom.tag
-    case_dir = joinpath(OUTPUT_DIR, case_tag)
+# Only mesh artifacts are shared within a scan. Each solve builds its own
+# finite-element spaces and constitutive state from its local mesh file.
+function prepare_mesh(case_dir, geom, cache)
     mkpath(case_dir)
+    key = (geom.bl_radius, geom.tr_radius, h_fine, h_coarse)
+    if haskey(cache, key)
+        println("Reusing double-notch mesh for $(geom.tag)")
+        for source in cache[key]
+            target = joinpath(case_dir, basename(source))
+            source == target || cp(source, target; force=true)
+        end
+        return GUI_RUN_MODE == "mesh" ? nothing : GmshDiscreteModel(joinpath(case_dir, "mesh_double_notched.msh"))
+    end
 
+    GUI_RUN_MODE == "mesh" && mesh_progress("GENERATING", geom.tag)
     mesh_file = create_mesh(case_dir, geom)
     model = GmshDiscreteModel(mesh_file)
-    writevtk(model, joinpath(case_dir, "mesh"))
+    vtk_files = writevtk(model, joinpath(case_dir, "mesh"))
+    GUI_RUN_MODE == "mesh" && mesh_progress("RENDERING")
     plot_mesh_png(Triangulation(model), case_dir)
+    cache[key] = [mesh_file, joinpath(case_dir, "mesh_double_notched.png")]
+    append!(cache[key], Iterators.flatten(vtk_files))
+    return model
+end
+
+function run_case(geom::GeometryCase, cache)
+    case_tag = geom.tag
+    case_dir = joinpath(OUTPUT_DIR, case_tag)
+    model = prepare_mesh(case_dir, geom, cache)
 
     mat = create_material()
     C_tensor = elastic_stiffness_plane_strain(mat)
@@ -623,8 +654,9 @@ end
 function run_simulation()
     mkpath(OUTPUT_DIR)
     rows = NamedTuple[]
+    cache = Dict{NTuple{4,Float64},Vector{String}}()
     for geom in CASES
-        push!(rows, run_case(geom))
+        push!(rows, run_case(geom, cache))
     end
 
     summary_csv = joinpath(OUTPUT_DIR, "scan_summary.csv")
@@ -644,15 +676,9 @@ function build_mesh_assets_only()
     println("=" ^ 78)
     println("Ductile double-notched specimen | mesh stage")
     println("=" ^ 78)
+    cache = Dict{NTuple{4,Float64},Vector{String}}()
     for geom in CASES
-        case_dir = joinpath(OUTPUT_DIR, geom.tag)
-        mkpath(case_dir)
-        mesh_progress("GENERATING", geom.tag)
-        mesh_file = create_mesh(case_dir, geom)
-        model_mesh = GmshDiscreteModel(mesh_file)
-        writevtk(model_mesh, joinpath(case_dir, "mesh"))
-        mesh_progress("RENDERING")
-        plot_mesh_png(Triangulation(model_mesh), case_dir)
+        prepare_mesh(joinpath(OUTPUT_DIR, geom.tag), geom, cache)
         println("  mesh ready: $(geom.tag)")
     end
 end
