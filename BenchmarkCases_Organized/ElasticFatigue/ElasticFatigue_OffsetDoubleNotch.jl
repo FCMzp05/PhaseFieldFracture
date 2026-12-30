@@ -19,6 +19,8 @@ ENV["GKSwstype"] = "100"
 using Plots
 gr(show=false)
 
+include(joinpath(@__DIR__, "..", "_displacement_space.jl"))
+
 const PLOT_FONT_FAMILY = "Times"
 default(
     fontfamily=PLOT_FONT_FAMILY,
@@ -383,9 +385,9 @@ function run_all()
         order = 1
         reffe_u = ReferenceFE(lagrangian, VectorValue{2,Float64}, order)
         reffe_d = ReferenceFE(lagrangian, Float64, order)
-        V_u = TestFESpace(model, reffe_u, conformity=:H1,
-                          dirichlet_tags=["bottom", "top", "left_anchor"],
-                          dirichlet_masks=[(false, true), (false, true), (true, true)])
+        V_u = displacement_space(model, reffe_u;
+            dirichlet_tags=["bottom", "top", "left_anchor"],
+            dirichlet_masks=[(false, true), (false, true), (true, true)])
         V_d = TestFESpace(model, reffe_d, conformity=:H1)
         U_d = TrialFESpace(V_d)
         cell_coords = get_cell_coordinates(Ω)

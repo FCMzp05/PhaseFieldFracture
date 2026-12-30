@@ -15,6 +15,8 @@ ENV["GKSwstype"] = "100"
 using Plots
 gr(show=false)
 
+include(joinpath(@__DIR__, "..", "BenchmarkCases_Organized", "_displacement_space.jl"))
+
 const PLOT_FONT_FAMILY = "Times"
 default(
     fontfamily=PLOT_FONT_FAMILY,
@@ -818,9 +820,9 @@ function run_compute_stage(params::SentParams, mesh_file::String, python_executa
     reffe_u = ReferenceFE(lagrangian, VectorValue{2,Float64}, order)
     reffe_d = ReferenceFE(lagrangian, Float64, order)
 
-    V_u = TestFESpace(model, reffe_u, conformity=:H1,
-                      dirichlet_tags=["bottom", "top"],
-                      dirichlet_masks=[(true, true), (true, true)])
+    V_u = displacement_space(model, reffe_u;
+        dirichlet_tags=["bottom", "top"],
+        dirichlet_masks=[(true, true), (true, true)])
     V_d = TestFESpace(model, reffe_d, conformity=:H1)
     U_d = TrialFESpace(V_d)
 
@@ -986,9 +988,9 @@ function run_compute_stage(params::SensParams, mesh_file::String, python_executa
     reffe_u = ReferenceFE(lagrangian, VectorValue{2,Float64}, order)
     reffe_d = ReferenceFE(lagrangian, Float64, order)
 
-    V_u = TestFESpace(model, reffe_u, conformity=:H1,
-                      dirichlet_tags=["bottom", "top", "left"],
-                      dirichlet_masks=[(true, true), (true, true), (false, true)])
+    V_u = displacement_space(model, reffe_u;
+        dirichlet_tags=["bottom", "top", "left"],
+        dirichlet_masks=[(true, true), (true, true), (false, true)])
     V_d = TestFESpace(model, reffe_d, conformity=:H1)
     U_d = TrialFESpace(V_d)
 

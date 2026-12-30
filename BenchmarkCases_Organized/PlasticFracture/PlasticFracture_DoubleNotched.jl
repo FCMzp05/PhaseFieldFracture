@@ -18,6 +18,8 @@ ENV["GKSwstype"] = "100"
 using Plots
 gr(show=false)
 
+include(joinpath(@__DIR__, "..", "_displacement_space.jl"))
+
 const PLOT_FONT_FAMILY = "Times"
 default(
     fontfamily=PLOT_FONT_FAMILY,
@@ -514,9 +516,9 @@ function run_case(geom::GeometryCase, cache)
 
     reffe_u = ReferenceFE(lagrangian, VectorValue{2,Float64}, order)
     # The shared upper-left corner follows both prescribed displacement components.
-    V_u = TestFESpace(model, reffe_u, conformity=:H1,
-                      dirichlet_tags=["bottom", "right", "top", "left", "loaded_corner"],
-                      dirichlet_masks=[(true, true), (true, true), (false, true), (true, false), (true, true)])
+    V_u = displacement_space(model, reffe_u;
+        dirichlet_tags=["bottom", "right", "top", "left", "loaded_corner"],
+        dirichlet_masks=[(true, true), (true, true), (false, true), (true, false), (true, true)])
 
     reffe_d = ReferenceFE(lagrangian, Float64, order)
     V_d = TestFESpace(model, reffe_d, conformity=:H1)

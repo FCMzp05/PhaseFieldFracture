@@ -19,6 +19,8 @@ using Gmsh: gmsh
 ENV["GKSwstype"] = "100"
 gr(show = false)
 
+include(joinpath(@__DIR__, "..", "_displacement_space.jl"))
+
 const PLOT_FONT_FAMILY = "Times"
 default(
     fontfamily=PLOT_FONT_FAMILY,
@@ -299,8 +301,8 @@ function run_case(model, case_label::String, R_ratio::Float64, output_dir::Strin
     V_s = TestFESpace(model, ReferenceFE(lagrangian, Float64, order); conformity=:H1)
     U_s = TrialFESpace(V_s)
     # The left support slides in x. The right support fixes both components.
-    V_u = TestFESpace(model, ReferenceFE(lagrangian, VectorValue{2,Float64}, order);
-        conformity=:H1, dirichlet_tags=["LeftSupport","RightSupport","LoadLine"],
+    V_u = displacement_space(model, ReferenceFE(lagrangian, VectorValue{2,Float64}, order);
+        dirichlet_tags=["LeftSupport","RightSupport","LoadLine"],
         dirichlet_masks=[(false,true), (true,true), (false,true)])
     fixed(x) = VectorValue(0.0,0.0)
     down(x) = VectorValue(0.0,-U_MAX)

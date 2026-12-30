@@ -17,6 +17,8 @@ using Plots
 gr()
 using DelimitedFiles
 
+include(joinpath(@__DIR__, "..", "_displacement_space.jl"))
+
 const PLOT_FONT_FAMILY = "Times"
 default(
     fontfamily=PLOT_FONT_FAMILY,
@@ -682,9 +684,9 @@ function run_simulation()
     order = 1
 
     reffe_u = ReferenceFE(lagrangian, VectorValue{2,Float64}, order)
-    V_u = TestFESpace(model, reffe_u, conformity=:H1,
-                      dirichlet_tags=["bottom", "top"],
-                      dirichlet_masks=[(true, true), (false, true)])
+    V_u = displacement_space(model, reffe_u;
+        dirichlet_tags=["bottom", "top"],
+        dirichlet_masks=[(true, true), (false, true)])
 
     U_u = TrialFESpace(V_u)
 

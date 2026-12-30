@@ -17,6 +17,8 @@ using Plots
 gr(show=false)
 using DelimitedFiles
 
+include(joinpath(@__DIR__, "..", "_displacement_space.jl"))
+
 const PLOT_FONT_FAMILY = "Times"
 default(
     fontfamily=PLOT_FONT_FAMILY,
@@ -438,9 +440,9 @@ function run_simulation()
     reffe_d  = ReferenceFE(lagrangian, Float64, order)
 
     # Both grips restrain horizontal motion. Only the top moves vertically.
-    V_u = TestFESpace(model, reffe_u, conformity=:H1,
-                      dirichlet_tags=["bottom", "top"],
-                      dirichlet_masks=[(true,true), (true,true)])
+    V_u = displacement_space(model, reffe_u;
+        dirichlet_tags=["bottom", "top"],
+        dirichlet_masks=[(true,true), (true,true)])
     V_d = TestFESpace(model, reffe_d, conformity=:H1)
     U_d = TrialFESpace(V_d)
 
