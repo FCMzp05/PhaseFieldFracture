@@ -58,7 +58,7 @@ Select **Plastic Fracture → Double notch** to compare the two biaxial loading 
 2. In **Compute**, choose **Preview** for two steps or **Full** for up to 400 steps, then select **Run**.
 3. In **Post-Process**, move through the damage history and open **Compare curves** to inspect the top reactions.
 
-Use **Fit** to restore the full view and **Save Results** to copy the run to another folder.
+Use **Fit** to restore the full view and **Save Results** to copy the run to another folder. To reopen it on this or another computer, choose **Settings → Open Results** and select the saved folder’s `manifest.json`.
 
 ## Benchmarks
 

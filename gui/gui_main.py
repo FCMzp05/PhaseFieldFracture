@@ -116,7 +116,7 @@ if __package__ in (None, ""):
         first_case_for_category,
         iter_cases_for_category,
     )
-    from run_manifest import RunManifest, dedupe_existing_paths, make_run_id, manifest_file_payloads, write_manifest
+    from run_manifest import RunManifest, dedupe_existing_paths, make_run_id, manifest_file_payloads, open_bundle, portable_manifest, write_manifest
 else:
     from . import desktop
     from .case_registry import (
@@ -136,7 +136,7 @@ else:
         first_case_for_category,
         iter_cases_for_category,
     )
-    from .run_manifest import RunManifest, dedupe_existing_paths, make_run_id, manifest_file_payloads, write_manifest
+    from .run_manifest import RunManifest, dedupe_existing_paths, make_run_id, manifest_file_payloads, open_bundle, portable_manifest, write_manifest
 
 
 RESULTS_DIR = GUI_DIR / "gui_results"
@@ -166,19 +166,6 @@ LIVE_CURVE_REFRESH_INTERVAL_MS = 120
 POSTPROCESS_REFRESH_DEBOUNCE_MS = 16
 JULIA_COMMAND = "julia"
 DEFAULT_JULIA_THREADS = "2"
-TOP_LEVEL_RESULT_PATTERNS = (
-    "mesh_*.msh",
-    "mesh_*.png",
-    "F_u_curve*.csv",
-    "F_u_curve*.png",
-    "d_final*.png",
-    "u_mag_final*.png",
-    "u_mag_*.png",
-    "von_mises_final*.png",
-    "von_mises_*.png",
-    "result*.vtu",
-    "snap*.png",
-)
 CASE_HEADER_SUMMARIES = {
     "sent_tension": "Single-edge notched tension (SENT) under monotonic tensile loading.",
     "sens_shear": "Single-edge notched shear (SENS) under monotonic shear loading.",
@@ -519,22 +506,6 @@ def julia_subprocess_env():
     ):
         env.pop(key, None)
     return env
-
-
-def purge_transient_gui_results() -> None:
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-
-    for directory in (MANIFEST_DIR, RUNS_DIR, VISUAL_EXPORT_DIR):
-        if directory.exists():
-            shutil.rmtree(directory)
-
-    for pattern in TOP_LEVEL_RESULT_PATTERNS:
-        for path in RESULTS_DIR.glob(pattern):
-            if path.is_file():
-                path.unlink()
-
-    if STOP_FLAG.exists():
-        STOP_FLAG.unlink()
 
 
 def load_transient_cache_preference() -> bool:
@@ -2126,10 +2097,10 @@ class FieldRangeWorker(QThread):
 class SaveResultsWorker(QThread):
     progress = pyqtSignal(int)
 
-    def __init__(self, manifest, manifest_path, target, parent=None):
+    def __init__(self, manifest, target, parent=None, *, imported=False):
         super().__init__(parent)
         self.manifest = RunManifest.from_dict(manifest.to_dict())
-        self.manifest_path = manifest_path
+        self.imported = imported
         self.target = target
         self.destination = None
         self.error = ""
@@ -2167,11 +2138,15 @@ class SaveResultsWorker(QThread):
         if bundle:
             if self.target.resolve().is_relative_to(root):
                 raise ValueError("Select an output folder outside the source run.")
-            for path in root.rglob("*"):
+            # A user-selected folder can contain unrelated files alongside the results.
+            sources = manifest_file_payloads(manifest) if self.imported else root.rglob("*")
+            for path in sources:
                 self._check()
                 rel = path.relative_to(root)
                 if path.is_symlink():
                     raise ValueError(f"Cannot archive a symbolic link: {rel}")
+                if rel == Path("manifest.json"):
+                    continue
                 if path.is_dir():
                     directories.append(rel)
                 else:
@@ -2180,8 +2155,8 @@ class SaveResultsWorker(QThread):
                 files[Path("visual_exports") / path.name] = path
         else:
             sources = manifest_file_payloads(manifest)
-            if self.manifest_path:
-                sources.append(Path(self.manifest_path))
+            if (self.target / "manifest.json").exists():
+                raise FileExistsError("Select a folder without an existing manifest.json.")
             for path in sources:
                 name = Path(path.name)
                 if name in files and files[name] != path:
@@ -2208,6 +2183,8 @@ class SaveResultsWorker(QThread):
             for name, source in files.items():
                 completed = self._copy(source, payload / name, versions[source], completed, total)
             self._check()
+            write_manifest(payload / "manifest.json", portable_manifest(manifest, flat=not bundle))
+            self._check()
             # Publish only complete copies. Qt refuses to rename over an existing destination.
             if bundle:
                 destination = self.target / root.name
@@ -2221,7 +2198,7 @@ class SaveResultsWorker(QThread):
             else:
                 published = []
                 try:
-                    for name in files:
+                    for name in (*files, Path("manifest.json")):
                         self._check()
                         path = self.target / name
                         source = QFile(str(payload / name))
@@ -2566,7 +2543,8 @@ class MainWindow(QMainWindow):
         self.actual_action = self.more_menu.addAction("Actual size")
         self.actual_action.triggered.connect(self._actual_size)
         self.more_menu.addSeparator()
-        self.keep_cache_action = QAction("Keep previous results", self)
+        self.addAction(self.more_menu.addAction("Open Results…", self._open_results, QKeySequence.Open))
+        self.keep_cache_action = QAction("Restore previous results", self)
         self.keep_cache_action.setCheckable(True)
         self.keep_cache_action.toggled.connect(self.on_keep_cache_toggled)
         self.more_menu.addAction(self.keep_cache_action)
@@ -3422,8 +3400,8 @@ class MainWindow(QMainWindow):
         self.keep_cache_action.blockSignals(True)
         self.keep_cache_action.setChecked(enabled)
         self.keep_cache_action.blockSignals(False)
-        hint = ("Mesh and compute files are kept between sessions." if enabled
-                else "Temporary mesh and compute files are cleared when the app closes.")
+        hint = ("Open the latest saved run for each benchmark on startup." if enabled
+                else "Start with default inputs. Saved files stay on disk.")
         self.keep_cache_action.setToolTip(hint)
         self.more_menu.setToolTipsVisible(True)
         self.more_button.setToolTip("Settings\n" + hint)
@@ -3433,7 +3411,7 @@ class MainWindow(QMainWindow):
         write_transient_cache_preference(self.keep_transient_results)
         self._sync_transient_cache_button()
         self._show_toast(
-            "Previous results will be kept" if self.keep_transient_results else "Temporary results will be cleared on exit",
+            "Previous results will reopen automatically" if self.keep_transient_results else "Automatic restore off. Files stay on disk.",
             "success" if self.keep_transient_results else "warning",
         )
 
@@ -3442,8 +3420,10 @@ class MainWindow(QMainWindow):
             return None
         try:
             payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if payload.get("run_dir") == ".":
+                return open_bundle(manifest_path)
             manifest = RunManifest.from_dict(payload)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
             return None
         if "run_profile" not in payload:
             runtime_params_path = Path(manifest.runtime_params_path) if manifest.runtime_params_path else None
@@ -3463,6 +3443,8 @@ class MainWindow(QMainWindow):
         return normalize_run_profile(payload.get("run_profile"), fallback="full")
 
     def _load_saved_manifest_for_case(self, case):
+        if not self.keep_transient_results:
+            return None, None
         latest_path = latest_manifest_path(case.case_id)
         manifest = self._load_manifest_file(latest_path)
         if manifest is not None:
@@ -3482,31 +3464,71 @@ class MainWindow(QMainWindow):
         case = CASE_DEFINITIONS[case_id]
         manifest_path, manifest = self._load_saved_manifest_for_case(case)
         if manifest is not None and manifest.case_id == case_id and manifest_path is not None:
-            self._apply_manifest_to_state(case_id, manifest_path, manifest)
-            runtime = Path(manifest.runtime_params_path) if manifest.runtime_params_path else None
-            saved = load_runtime_param_map(runtime)
-            if saved:
-                for key in state["params"].keys() & saved.keys():
-                    state["params"][key] = self._format_value(saved[key])
-                if case.protocol_case_name:
-                    state["split"] = saved.get("split", "spectral")
-                elif case.scan_editor_kind and state["saved_studies"]:
-                    rows = state["saved_studies"].values()
-                    if all(all(col.key in row for col in self._scan_columns_for_case(case_id)) for row in rows):
-                        state["scan_cases"] = [{k: self._format_value(v) for k, v in row.items()} for row in rows]
-            elif case.protocol_case_name:
-                state["mesh_ready"] = False
-                state["mesh_status"] = "Saved inputs unavailable. Regenerate this mesh before computing."
+            self._restore_run(case, manifest_path, manifest)
         else:
             state["manifest_checked"] = True
 
-    def _load_manifests_from_disk(self):
-        for case in CASE_REGISTRY:
-            manifest_path, manifest = self._load_saved_manifest_for_case(case)
-            if manifest is not None and manifest_path is not None:
-                self._apply_manifest_to_state(case.case_id, manifest_path, manifest)
-            else:
-                self.case_states[case.case_id]["manifest_checked"] = True
+    def _restore_run(self, case, manifest_path, manifest):
+        case_id = case.case_id
+        state = self.case_states[case_id]
+        self._apply_manifest_to_state(case_id, manifest_path, manifest)
+        runtime = Path(manifest.runtime_params_path) if manifest.runtime_params_path else None
+        saved = load_runtime_param_map(runtime)
+        if saved:
+            for key in state["params"].keys() & saved.keys():
+                state["params"][key] = self._format_value(saved[key])
+            if case.protocol_case_name:
+                state["split"] = saved.get("split", "spectral")
+            elif case.scan_editor_kind and state["saved_studies"]:
+                rows = state["saved_studies"].values()
+                if all(all(col.key in row for col in self._scan_columns_for_case(case_id)) for row in rows):
+                    state["scan_cases"] = [{k: self._format_value(v) for k, v in row.items()} for row in rows]
+        elif case.protocol_case_name:
+            state["mesh_ready"] = False
+            state["mesh_status"] = "Saved inputs unavailable. Regenerate this mesh before computing."
+
+    def _open_results(self):
+        if self.worker or self._save_worker or self.visual_export_workers:
+            self._show_toast("Wait for the current task to finish.", "warning")
+            return
+        name, _ = QFileDialog.getOpenFileName(self, "Open Results", str(RUNS_DIR), "Run manifest (manifest.json)")
+        if not name:
+            return
+        path = Path(name)
+        try:
+            manifest = open_bundle(path)
+            case = CASE_DEFINITIONS.get(manifest.case_id)
+            if not case or case.category_id != manifest.category_id:
+                raise ValueError("Unknown benchmark in the selected run.")
+            previous = self.case_states[case.case_id]
+            self.case_states[case.case_id] = self._new_case_state(case.case_id)
+            try:
+                self._restore_run(case, path, manifest)
+            except Exception:
+                self.case_states[case.case_id] = previous
+                raise
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+            QMessageBox.warning(self, "Cannot open results", str(exc))
+            return
+
+        self.current_case = case.case_id
+        self.current_category = case.category_id
+        state = self._current_state()
+        state["imported"] = True
+        state["mesh_ready"] = False
+        state["mesh_status"] = "Imported results. Generate a mesh before computing."
+        self._log_reset = True
+        self._apply_case_params_to_inputs(case.case_id)
+        self._apply_case_state_to_ui()
+        self._set_idle_state()
+        view = ("Damage" if manifest.damage_paths or manifest.snapshot_paths else
+                "Comparison Curve" if case.comparison_curve_columns and manifest.curve_csv_paths else
+                "Curve" if manifest.curve_csv_paths else "Mesh" if manifest.mesh_paths else
+                "Visual Export" if manifest.exported_visual_paths else "Von Mises")
+        index = self.postprocess_view_combo.findData(view)
+        if index >= 0:
+            self.postprocess_view_combo.setCurrentIndex(index)
+        self.tabs.setCurrentIndex(self.post_tab_index)
 
     def _make_manifest(
         self,
@@ -4022,6 +4044,7 @@ class MainWindow(QMainWindow):
         state["history_index"].clear()
         state["field_ranges"].clear()
         state["stress_sources"].clear()
+        state["imported"] = False
         state["manifest_path"] = manifest_path
         state["manifest"] = manifest
         state["manifest_checked"] = True
@@ -4162,8 +4185,9 @@ class MainWindow(QMainWindow):
             if x_index >= len(row) or y_index >= len(row):
                 continue
             try:
-                x_values.append(float(row[x_index]))
-                y_values.append(float(row[y_index]))
+                x, y = float(row[x_index]), float(row[y_index])
+                x_values.append(x)
+                y_values.append(y)
             except (TypeError, ValueError):
                 continue
         result = (x_values, y_values)
@@ -4995,6 +5019,8 @@ class MainWindow(QMainWindow):
 
     def _von_mises_cache_dir(self, case_id: str) -> Path | None:
         state = self.case_states[case_id]
+        if state.get("imported"):
+            return RESULTS_DIR / "postprocess_cache" / case_id
         run_dir_value = state.get("run_dir")
         if not run_dir_value:
             return None
@@ -5800,13 +5826,55 @@ class MainWindow(QMainWindow):
         retry = QPushButton("Retry")
         retry.hide()
         controls.addWidget(retry)
+        cancel = QPushButton("Cancel")
+        controls.addWidget(cancel)
         close = QPushButton("Hide")
         close.clicked.connect(dialog.close)
         controls.addWidget(close)
         layout.addLayout(controls)
         process = self._setup_process = QProcess(dialog)
+        # Keep the download staging area owned by the GUI even if the installer is killed.
+        staging = None
+        if os.environ.get("PFF_HOME"):
+            try:
+                staging = tempfile.TemporaryDirectory(dir=desktop.home(), ignore_cleanup_errors=True)
+            except (ValueError, OSError) as exc:
+                self._setup_process = None
+                dialog.deleteLater()
+                QMessageBox.warning(self, "Julia setup", str(exc))
+                return
+            env = QtCore.QProcessEnvironment.systemEnvironment()
+            env.insert("PFF_SETUP_TEMP", staging.name)
+            process.setProcessEnvironment(env)
         process.setProcessChannelMode(QProcess.MergedChannels)
         process.setWorkingDirectory(str(REPO_ROOT))
+
+        cancelled = False
+
+        def stop_setup():
+            nonlocal cancelled
+            if self._setup_process is not process or cancelled:
+                return
+            cancelled = True
+            cancel.setEnabled(False)
+            status.setText("Cancelling Julia setup…")
+            pid = process.processId()
+            if not pid:
+                process.started.connect(process.kill)
+            elif os.name == "nt":
+                taskkill = Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"
+                if not QProcess.startDetached(str(taskkill), ["/PID", str(pid), "/T", "/F"]):
+                    process.kill()
+                QTimer.singleShot(3000, lambda: process.kill() if self._setup_process is process else None)
+            else:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    # Setup may still be starting, before it creates its private session.
+                    process.kill()
+
+        self._cancel_setup = stop_setup
+        cancel.clicked.connect(stop_setup)
 
         def output():
             while process.canReadLine():
@@ -5820,9 +5888,17 @@ class MainWindow(QMainWindow):
             if tail:
                 details.appendPlainText(tail)
             self._setup_process = None
-            success = code == 0 and bool(desktop.solver_settings())
-            status.setText("Julia is ready. Start the mesh or computation when needed." if success
-                           else "Setup failed. Check the details below and retry.")
+            self._cancel_setup = None
+            if staging:
+                staging.cleanup()
+            cancel.hide()
+            success = not cancelled and code == 0 and bool(desktop.solver_settings())
+            if cancelled:
+                status.setText("Julia setup cancelled. Retry when ready.")
+            elif success:
+                status.setText("Julia is ready. Start the mesh or computation when needed.")
+            else:
+                status.setText("Setup failed. Check the details below and retry.")
             close.setText("Close")
             retry.setVisible(not success)
             dialog.setAttribute(Qt.WA_DeleteOnClose)
@@ -5939,7 +6015,7 @@ class MainWindow(QMainWindow):
         target = QFileDialog.getExistingDirectory(self, "Select Output Folder", str(REPO_ROOT))
         if not target:
             return
-        worker = SaveResultsWorker(manifest, state["manifest_path"], Path(target), self)
+        worker = SaveResultsWorker(manifest, Path(target), self, imported=state.get("imported", False))
         self._save_worker = worker
         self._update_save_button()
         self._save_dialog = QProgressDialog("Copying result files…", "Cancel", 0, 100, self)
@@ -6056,8 +6132,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         if self._setup_process:
             self._closing = True
-            self._setup_dialog.show()
-            self._show_toast("The workbench will close when Julia setup finishes.", "warning")
+            self._cancel_setup()
             event.ignore()
             return
         if self.worker is not None and self.worker.isRunning():
@@ -6082,8 +6157,6 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self.cleanup_runtime_params()
-        if not self.keep_transient_results:
-            purge_transient_gui_results()
         super().closeEvent(event)
 
     def _fit_screen(self, screen, initial=False):
@@ -6167,8 +6240,6 @@ def configure_qt():
 
 def main():
     configure_qt()
-    if not load_transient_cache_preference():
-        purge_transient_gui_results()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
     RUNS_DIR.mkdir(parents=True, exist_ok=True)

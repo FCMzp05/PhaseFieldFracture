@@ -111,7 +111,7 @@ def download_julia():
     location = home() / f"julia-{JULIA_VERSION}"
     if location.exists():
         raise RuntimeError(f"Unable to start Julia in {location}. Set PFF_JULIA to a working executable.")
-    with tempfile.TemporaryDirectory(dir=home()) as temp:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("PFF_SETUP_TEMP") or home()) as temp:
         archive = Path(temp) / Path(path).name
         url = "https://julialang-s3.julialang.org/bin/" + path
         print(f"Downloading Julia {JULIA_VERSION} from julialang.org…", flush=True)
@@ -218,6 +218,8 @@ def launch():
 if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["julia"]:
+            if os.name == "posix":
+                os.setsid()
             setup_solver()
         elif len(sys.argv) == 1:
             sys.exit(launch())

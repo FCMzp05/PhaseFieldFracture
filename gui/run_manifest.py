@@ -6,7 +6,7 @@ import re
 from uuid import uuid4
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Dict, Iterable, List
 
 
@@ -116,3 +116,61 @@ def manifest_file_payloads(manifest: RunManifest) -> List[Path]:
         files.extend(Path(path) for path in bucket)
     files.extend(Path(path) for path in manifest.exported_visual_paths.values())
     return [path for path in files if path.exists()]
+
+
+def portable_manifest(manifest: RunManifest, *, flat=False) -> RunManifest:
+    """Store paths relative to the copy, without changing the live run."""
+    root = PureWindowsPath(manifest.run_dir or ".")
+
+    def relative(raw):
+        path = PureWindowsPath(raw)
+        if flat:
+            return path.name
+        if path.anchor:
+            path = path.relative_to(root)
+        if path.anchor or ".." in path.parts:
+            raise ValueError(f"Result outside the run folder: {raw}")
+        return path.as_posix()
+
+    data = manifest.to_dict()
+    for name, values in data.items():
+        if name.endswith("_paths") and isinstance(values, list):
+            data[name] = [relative(value) for value in values]
+    data["run_dir"] = "."
+    data["native_output_dir"] = "." if flat else relative(manifest.native_output_dir or "native")
+    if manifest.runtime_params_path:
+        data["runtime_params_path"] = relative(manifest.runtime_params_path)
+    data["source_script"] = PureWindowsPath(manifest.source_script).name
+    data["exported_visual_paths"] = {
+        key: ("" if flat else "visual_exports/") + PureWindowsPath(value).name
+        for key, value in manifest.exported_visual_paths.items()
+    }
+    return RunManifest.from_dict(data)
+
+
+def open_bundle(path: Path) -> RunManifest:
+    """Rebase both legacy absolute manifests and portable copies onto their own folder."""
+    root = path.parent.resolve()
+    saved = load_manifest(path)
+    manifest = portable_manifest(saved, flat=not saved.run_dir)
+
+    def local(raw):
+        target = (root / raw).resolve()
+        if not target.is_relative_to(root):
+            raise ValueError("A result points outside the selected folder.")
+        return str(target)
+
+    data = manifest.to_dict()
+    data["run_dir"] = str(root)
+    data["native_output_dir"] = local(manifest.native_output_dir)
+    if manifest.runtime_params_path:
+        data["runtime_params_path"] = local(manifest.runtime_params_path)
+    for name, values in data.items():
+        if name.endswith("_paths") and isinstance(values, list):
+            data[name] = [local(value) for value in values]
+    data["exported_visual_paths"] = {k: local(v) for k, v in manifest.exported_visual_paths.items()}
+    resolved = RunManifest.from_dict(data)
+    if not any(p.is_file() and str(p) != resolved.runtime_params_path
+               for p in manifest_file_payloads(resolved)):
+        raise ValueError("No results found. Select manifest.json inside a complete saved run.")
+    return resolved

@@ -85,7 +85,7 @@ class GuiPostprocessTests(unittest.TestCase):
         self.app.processEvents()
 
     def _write_postprocess_manifest(self, case_id: str, *, damage_frames: int = 0, displacement_frames: int = 0, vtk_frames: int = 0):
-        native_dir = self.temp_path / f"{case_id}_native"
+        native_dir = self.runs_dir / case_id / f"{case_id}_20260402_000000" / "native"
         native_dir.mkdir(parents=True, exist_ok=True)
 
         mesh_msh = native_dir / "mesh_SENT.msh"
@@ -147,6 +147,118 @@ class GuiPostprocessTests(unittest.TestCase):
             displacement_paths=displacement_paths + [str(displacement_png)],
         )
         write_manifest(self.manifest_dir / f"{case_id}_latest.json", manifest)
+
+    def test_all_benchmarks_open_offscreen(self):
+        self._open_window()
+        for case in gui_main.CASE_REGISTRY:
+            self._select_case(case.case_id)
+            self.assertEqual(self.window.current_case, case.case_id)
+            self.assertIsNone(self.window.worker)
+            self.assertIsNone(self.window._setup_process)
+
+    def test_saved_curve_samples(self):
+        # Two saved rows per case. CT uses the last two rows of a 60,000-cycle history.
+        # The study traces are load_bias, H01E and aligned, respectively.
+        expected = {
+            "sent_tension": ([4e-5, 8e-5], [0.005667728820377002, 0.011335296734755865]),
+            "sens_shear": ([.0001, .0002], [0.0048652855127347275, 0.009730397061112825]),
+            "double_notched_monotonic": ([1/60, 1/30], [6.187657903916388, 9.126482909659458]),
+            "fang_flat_grooved_scan": ([.01, .02], [0.2656275465283278, 0.5310142947652692]),
+            "offset_double_notch_fatigue": ([1, 2], [13., 13.]),
+            "tpb_fatigue": ([1, 2], [0., 0.]),
+            "sent_elasto_plastic_fatigue": ([1, 2], [0., 0.]),
+            "ct_elasto_plastic_fatigue": ([59900, 60000], [0.12961956428864063] * 2),
+        }
+        self._open_window()
+        self.assertEqual(set(expected), set(gui_main.CASE_DEFINITIONS))
+        for key, values in expected.items():
+            with self.subTest(case=key):
+                path = Path(__file__).parent / "fixtures" / (key + ".csv")
+                case = gui_main.CASE_DEFINITIONS[key]
+                columns = case.curve_columns or case.comparison_curve_columns
+                self.assertEqual(self.window._load_xy_from_csv(path, *columns), values)
+
+    def test_restore_disabled_allows_manual_import_of_moved_run(self):
+        gui_main.write_transient_cache_preference(False)
+        self._write_postprocess_manifest("sent_tension")
+        self._open_window()
+        w = self.window
+        self.assertIsNone(w.case_states["sent_tension"]["manifest"])
+        saved = self.manifest_dir / "sent_tension_latest.json"
+        manifest = load_manifest(saved)
+        run = Path(manifest.run_dir)
+        write_manifest(run / "manifest.json", manifest)
+        target = self.temp_path / "历史 data"
+        target.mkdir()
+        saver = gui_main.SaveResultsWorker(manifest, target)
+        saver.run()
+        self.assertFalse(saver.error)
+        moved = saver.destination.rename(target / "renamed")
+        run.rename(self.temp_path / "offline")
+        path = moved / "manifest.json"
+        self.assertEqual(load_manifest(path).run_dir, ".")
+        with mock.patch.object(gui_main.QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+            w._open_results()
+        self.assertEqual(w.tabs.currentIndex(), w.post_tab_index)
+        self.assertEqual(w._current_state()["curve_y"], [0., 2.])
+        self.assertFalse(w._current_state()["mesh_ready"])
+        self.assertEqual(load_manifest(saved).run_dir, str(run))
+        (moved / "unrelated.txt").write_text("private")
+        another = gui_main.SaveResultsWorker(w._current_state()["manifest"], target, imported=True)
+        another.run()
+        self.assertFalse(another.error)
+        self.assertFalse((another.destination / "unrelated.txt").exists())
+        self.assertTrue((another.destination / "native/F_u_curve_SENT.csv").is_file())
+        manifest.run_dir = r"C:\old\run"
+        manifest.native_output_dir = manifest.run_dir + r"\native"
+        manifest.curve_csv_paths = [manifest.native_output_dir + r"\F_u_curve_SENT.csv"]
+        manifest.mesh_paths = manifest.damage_paths = manifest.displacement_paths = []
+        write_manifest(path, manifest)
+        self.assertEqual(gui_main.open_bundle(path).curve_csv_paths, [str(moved / "native/F_u_curve_SENT.csv")])
+        manifest.curve_csv_paths = ["../outside.csv"]
+        write_manifest(path, manifest)
+        with self.assertRaises(ValueError):
+            gui_main.open_bundle(path)
+
+    def test_setup_can_be_cancelled_and_retried(self):
+        self._open_window()
+        w = self.window
+        with mock.patch.object(gui_main, "GUI_DIR", self.temp_path), \
+                mock.patch.dict(os.environ, {"PFF_HOME": str(self.temp_path)}), \
+                mock.patch.object(gui_main.QMessageBox, "question", return_value=gui_main.QMessageBox.Yes), \
+                mock.patch.object(gui_main.desktop, "solver_settings", return_value={"executable": "fake"}):
+            script = self.temp_path / "desktop.py"
+            script.write_text("import os, time\nif os.name == 'posix': os.setsid()\nprint('ready')\ntime.sleep(10)\n")
+            w._setup_julia()
+            dialog = w._setup_dialog
+            self._wait_for_mesh(lambda: "ready" in dialog.findChild(gui_main.QPlainTextEdit).toPlainText())
+            next(b for b in dialog.findChildren(gui_main.QPushButton) if b.text() == "Cancel").click()
+            self._wait_for_mesh(lambda: w._setup_process is None)
+            self.assertIn("cancelled", dialog.findChild(gui_main.QLabel).text())
+            script.write_text("print('done')\n")
+            next(b for b in dialog.findChildren(gui_main.QPushButton) if b.text() == "Retry").click()
+            self._wait_for_mesh(lambda: w._setup_process is None)
+            self.assertIn("Julia is ready", w._setup_dialog.findChild(gui_main.QLabel).text())
+            w._setup_dialog.close()
+
+    def test_closing_during_setup_stops_installer_and_removes_staging(self):
+        self._open_window()
+        w = self.window
+        w.show()
+        with mock.patch.object(gui_main, "GUI_DIR", self.temp_path), \
+                mock.patch.dict(os.environ, {"PFF_HOME": str(self.temp_path)}), \
+                mock.patch.object(gui_main.QMessageBox, "question", return_value=gui_main.QMessageBox.Yes):
+            script = self.temp_path / "desktop.py"
+            script.write_text("import os, time\nif os.name == 'posix': os.setsid()\n"
+                              "print(os.environ['PFF_SETUP_TEMP'])\ntime.sleep(10)\n")
+            w._setup_julia()
+            details = w._setup_dialog.findChild(gui_main.QPlainTextEdit)
+            self._wait_for_mesh(lambda: bool(details.toPlainText()))
+            stage = Path(details.toPlainText().strip())
+            self.assertTrue(stage.is_dir())
+            w.close()
+            self._wait_for_mesh(lambda: w._setup_process is None and not w.isVisible())
+            self.assertFalse(stage.exists())
 
     def test_scale_ticks_cover_damage_small_displacements_and_zero(self):
         ticks, multiplier = gui_main.scale_ticks("d", 1., 240)
@@ -1084,11 +1196,11 @@ class GuiPostprocessTests(unittest.TestCase):
         self.assertFalse(self.window.curve_surface.isHidden())
         self.assertTrue(self.window.curve_toggle_button.isChecked())
         self.assertTrue(self.window.keep_cache_action.isChecked())
-        self.assertEqual(self.window.keep_cache_action.text(), "Keep previous results")
+        self.assertEqual(self.window.keep_cache_action.text(), "Restore previous results")
         self.assertEqual(self.window.more_button.accessibleName(), "Settings")
         self.assertIn(self.window.keep_cache_action, self.window.more_button.menu().actions())
 
-    def test_default_close_keeps_results_until_the_user_opts_out(self):
+    def test_disabling_restore_never_deletes_runs(self):
         run_dir = self.runs_dir / "sent_tension" / "sent_tension_20260402_000000"
         run_dir.mkdir(parents=True, exist_ok=True)
         payload_path = run_dir / "snap_SENT_0001.png"
@@ -1107,7 +1219,7 @@ class GuiPostprocessTests(unittest.TestCase):
         self.window.close()
         self.app.processEvents()
         self.window = None
-        self.assertFalse(run_dir.exists())
+        self.assertEqual(payload_path.read_text(), "cached")
 
     def test_keep_temp_cache_menu_action_preserves_results_across_reopen(self):
         gui_main.write_transient_cache_preference(False)
@@ -1125,7 +1237,7 @@ class GuiPostprocessTests(unittest.TestCase):
         self.assertTrue(self.window.keep_transient_results)
         self.assertTrue(gui_main.load_transient_cache_preference())
         self.assertTrue(self.window.keep_cache_action.isChecked())
-        self.assertEqual(self.window.keep_cache_action.text(), "Keep previous results")
+        self.assertEqual(self.window.keep_cache_action.text(), "Restore previous results")
         self.assertEqual(self.window.more_button.accessibleName(), "Settings")
 
         self.window.close()
@@ -1138,7 +1250,7 @@ class GuiPostprocessTests(unittest.TestCase):
         self._open_window()
         self.assertTrue(self.window.keep_transient_results)
         self.assertTrue(self.window.keep_cache_action.isChecked())
-        self.assertEqual(self.window.keep_cache_action.text(), "Keep previous results")
+        self.assertEqual(self.window.keep_cache_action.text(), "Restore previous results")
 
     def test_compute_switches_between_damage_and_stress(self):
         self._open_window()
@@ -1366,18 +1478,18 @@ class GuiPostprocessTests(unittest.TestCase):
         manifest_file = self.manifest_dir / "sent_tension_latest.json"
         manifest = load_manifest(manifest_file)
         source = Path(manifest.run_dir)
-        source.mkdir(parents=True)
+        source.mkdir(parents=True, exist_ok=True)
         (source / "values.csv").write_bytes(b"original")
         target = self.temp_path / "target"
         existing = target / source.name
         existing.mkdir(parents=True)
         (existing / "values.csv").write_bytes(b"keep")
-        saver = gui_main.SaveResultsWorker(manifest, manifest_file, target)
+        saver = gui_main.SaveResultsWorker(manifest, target)
         saver.run()
         self.assertFalse(saver.error)
         self.assertEqual((existing / "values.csv").read_bytes(), b"keep")
         self.assertEqual((saver.destination / "values.csv").read_bytes(), b"original")
-        cancelled = gui_main.SaveResultsWorker(manifest, manifest_file, target)
+        cancelled = gui_main.SaveResultsWorker(manifest, target)
         with mock.patch.object(cancelled, "_copy", side_effect=InterruptedError):
             cancelled.run()
         self.assertTrue(cancelled.cancelled)

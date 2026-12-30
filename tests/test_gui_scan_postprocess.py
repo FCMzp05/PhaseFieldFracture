@@ -36,6 +36,7 @@ class GuiScanPostprocessTests(unittest.TestCase):
             mock.patch.object(gui_main, "MANIFEST_DIR", self.manifest_dir),
             mock.patch.object(gui_main, "RUNS_DIR", self.runs_dir),
             mock.patch.object(gui_main, "VISUAL_EXPORT_DIR", self.visual_export_dir),
+            mock.patch.object(gui_main, "TRANSIENT_CACHE_PREF_PATH", self.temp_path / "prefs.json"),
             mock.patch.object(gui_main, "STOP_FLAG", self.temp_path / "gui_stop.flag"),
         ]
         for patcher in self.patchers:
@@ -207,7 +208,7 @@ class GuiScanPostprocessTests(unittest.TestCase):
 
         self.assertIsNotNone(manifest)
         self.assertEqual(
-            {str(Path(path).relative_to(native_dir)) for path in manifest.curve_csv_paths},
+            {Path(path).relative_to(native_dir).as_posix() for path in manifest.curve_csv_paths},
             {"scan_summary.csv", "aligned/history.csv", "offset_mid/history.csv"},
         )
 
@@ -229,7 +230,6 @@ class GuiScanPostprocessTests(unittest.TestCase):
         curve_b.write_text("u_mm,F_kN\n0.0,0.0\n0.1,2.5\n0.2,6.5\n", encoding="utf-8")
         self._write_manifest(case_id, native_dir, [summary_csv, curve_a, curve_b])
 
-        self.window._load_manifests_from_disk()
         self._select_case(case_id)
 
         view_names = [self.window.postprocess_view_combo.itemText(index) for index in range(self.window.postprocess_view_combo.count())]
