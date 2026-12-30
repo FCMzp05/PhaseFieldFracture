@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import meshio
 import numpy as np
 from PyQt5.QtCore import QPoint, QPointF, QPropertyAnimation, Qt
-from PyQt5.QtGui import QColor, QFontInfo, QFontMetricsF, QImage, QWheelEvent
+from PyQt5.QtGui import QColor, QFontMetricsF, QImage, QWheelEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QGraphicsOpacityEffect
 from PyQt5.QtWidgets import QApplication
@@ -294,13 +294,28 @@ class GuiPostprocessTests(unittest.TestCase):
             cell_data={"sigmaeq": [np.zeros(1)]},
         )
         for field in ("Displacement", "Von Mises"):
-            self.assertIsNone(gui_main.peak_field(mesh, field))
-            self.assertFalse(gui_main.spatial_values(mesh, field)[0].any())
+            self.assertIsNone(gui_main.peak_field(mesh, field, "tpb_fatigue"))
+            self.assertFalse(gui_main.spatial_values(mesh, field, "tpb_fatigue")[0].any())
         mesh.point_data.update(u_peak=np.tile([.003, .004], (3, 1)), d_peak=np.zeros(3))
         mesh.cell_data["sigmaeq_peak"] = [np.array([.25])]
-        np.testing.assert_allclose(gui_main.spatial_values(mesh, "Displacement")[0], .005)
-        np.testing.assert_allclose(gui_main.spatial_values(mesh, "Von Mises")[0], .25)
-        np.testing.assert_allclose(gui_main.spatial_values(mesh, "Damage")[0], 1.)
+        np.testing.assert_allclose(gui_main.spatial_values(mesh, "Displacement", "tpb_fatigue")[0], .005)
+        np.testing.assert_allclose(gui_main.spatial_values(mesh, "Von Mises", "tpb_fatigue")[0], .25)
+        np.testing.assert_allclose(gui_main.spatial_values(mesh, "Damage", "tpb_fatigue")[0], 1.)
+
+    def test_sent_fatigue_keeps_displacement_and_stress_at_cycle_end(self):
+        case = "sent_elasto_plastic_fatigue"
+        mesh = mock.Mock(point_data={"u": np.array([[.003, .004]]), "u_peak": np.array([[.03, .04]]),
+                                    "sigmaeq": np.array([120.])}, cell_data={})
+        np.testing.assert_allclose(gui_main.spatial_values(mesh, "Displacement", case)[0], .005)
+        np.testing.assert_allclose(gui_main.spatial_values(mesh, "Von Mises", case)[0], 120.)
+        self.assertIsNone(gui_main.peak_field(mesh, "Displacement", case))
+        self._write_postprocess_manifest(case, vtk_frames=1)
+        manifest = load_manifest(gui_main.latest_manifest_path(case))
+        with mock.patch.object(gui_main, "read_mesh_cached", return_value=mesh):
+            worker = gui_main.FieldRangeWorker(manifest, field="Displacement", unit="mm")
+            worker.run()
+            self.assertFalse(worker.error)
+            self.assertAlmostEqual(worker.limit, .005)
 
     def test_numeric_damage_matches_the_study_and_preserves_raster_only_frames(self):
         case = "double_notched_monotonic"
@@ -415,7 +430,10 @@ class GuiPostprocessTests(unittest.TestCase):
     def test_chart_fonts_styles_and_data_stay_local_to_the_gui(self):
         self._open_window()
         w = self.window
-        self.assertTrue(QFontInfo(w.log_box.font()).fixedPitch())
+        w.log_box.ensurePolished()
+        log_metrics = QFontMetricsF(w.log_box.font())
+        widths = [log_metrics.horizontalAdvance(c) for c in "0123456789iW.: -+"]
+        self.assertLess(max(widths) - min(widths), .1, w.log_box.fontInfo().family())
         metrics = QFontMetricsF(gui_main.data_font())
         widths = [metrics.horizontalAdvance(c) for c in "0123456789"]
         self.assertLess(max(widths)-min(widths), .1)

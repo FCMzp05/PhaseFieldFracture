@@ -34,7 +34,7 @@ from PyQt5.QtCore import (
     pyqtSignal,
 )
 from PyQt5.QtGui import (
-    QColor, QCursor, QFont, QFontDatabase, QFontInfo, QFontMetricsF, QImage, QImageReader,
+    QColor, QCursor, QFont, QFontDatabase, QFontMetricsF, QImage, QImageReader,
     QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform,
 )
 from PyQt5.QtWidgets import (
@@ -298,19 +298,29 @@ def data_font(pixels=13, italic=False):
 
 
 def log_font():
-    font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
-    if not QFontInfo(font).fixedPitch():
-        database = QFontDatabase()
-        for family in ("Consolas", "Menlo", "Liberation Mono", "DejaVu Sans Mono", "Courier New"):
-            if database.isFixedPitch(family):
-                font = QFont(family)
-                break
-        else:
-            font = QFont()
-            font.setStyleHint(QFont.Monospace)
-            font.setFixedPitch(True)
-    font.setPixelSize(12)
-    return font
+    # Check the resolved glyphs at the size used by the log. On Windows,
+    # Qt can substitute a proportional font for the system fixed font.
+    installed = set(QFontDatabase().families())
+    system = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+    for family in ("Consolas", "Menlo", "Liberation Mono", "DejaVu Sans Mono", "Courier New", system.family()):
+        if family not in installed:
+            continue
+        font = QFont(family)
+        font.setStyleHint(QFont.Monospace)
+        font.setFixedPitch(True)
+        font.setPixelSize(12)
+        metrics = QFontMetricsF(font)
+        widths = [metrics.horizontalAdvance(c) for c in "iW0. "]
+        if max(widths) - min(widths) < .1:
+            return font
+    bundled = Path(mpl.get_data_path()) / "fonts" / "ttf" / "DejaVuSansMono.ttf"
+    font_id = QFontDatabase.addApplicationFont(str(bundled))
+    if font_id >= 0:
+        system = QFont(QFontDatabase.applicationFontFamilies(font_id)[0])
+    system.setStyleHint(QFont.Monospace)
+    system.setFixedPitch(True)
+    system.setPixelSize(12)
+    return system
 
 
 def display_value(value):
@@ -872,16 +882,18 @@ class SpecimenGeometry:
                    for x, y in self.features)
 
 
-def peak_field(mesh, field):
+def peak_field(mesh, field, case_id):
+    if case_id != "tpb_fatigue":
+        return None
     key = {"Displacement": "u_peak", "Von Mises": "sigmaeq_peak"}.get(field)
     return key if key and (key in mesh.point_data or key in mesh.cell_data) else None
 
 
-def spatial_values(mesh, field):
+def spatial_values(mesh, field, case_id):
     """Read native node or cell values in the file's order, without interpolation."""
     import numpy as np
 
-    key = peak_field(mesh, field) or {"Damage": "d", "Displacement": "uh", "Von Mises": "sigmaeq"}[field]
+    key = peak_field(mesh, field, case_id) or {"Damage": "d", "Displacement": "uh", "Von Mises": "sigmaeq"}[field]
     if key == "uh" and key not in mesh.point_data and key not in mesh.cell_data:
         key = "u"
     if key in mesh.point_data:
@@ -924,7 +936,7 @@ class SpatialReader(QThread):
         from matplotlib.path import Path as PlotPath
         from matplotlib.transforms import Affine2D
 
-        version, field, palette, limit, resolution, stress_unit, material = self.key
+        version, field, palette, limit, resolution, stress_unit, material, case_id = self.key
         mesh = read_mesh_cached(version[0])
         points = np.asarray(mesh.points[:, :2], dtype=float)
         blocks = [(i, block.data[:, :3]) for i, block in enumerate(mesh.cells)
@@ -934,7 +946,7 @@ class SpatialReader(QThread):
         cells = np.concatenate([part for _, part in blocks])
         if field != "Mesh":
             try:
-                values, nodal = spatial_values(mesh, field)
+                values, nodal = spatial_values(mesh, field, case_id)
             except KeyError:
                 if field != "Von Mises" or material is None:
                     raise
@@ -950,8 +962,8 @@ class SpatialReader(QThread):
             raise ValueError("Invalid spatial bounds")
         self.bounds = tuple(map(float, (x, y, w, h)))
         self.counts = (len(lo), len(cells))
-        self.at_peak = bool(peak_field(mesh, field))
-        self.has_stress = bool(peak_field(mesh, "Von Mises")) or "sigmaeq" in mesh.point_data or "sigmaeq" in mesh.cell_data
+        self.at_peak = bool(peak_field(mesh, field, case_id))
+        self.has_stress = bool(peak_field(mesh, "Von Mises", case_id)) or "sigmaeq" in mesh.point_data or "sigmaeq" in mesh.cell_data
         self.data_range = None
         self.matched = self.geometry is not None and self.geometry.matches(self.bounds, lo)
         width, height = max(1, round(resolution*w/max(w, h))), max(1, round(resolution*h/max(w, h)))
@@ -1993,7 +2005,7 @@ class FieldRangeWorker(QThread):
         maximum = 0.
         for i, path in enumerate(self.sources):
             self._check()
-            values, _ = spatial_values(read_mesh_cached(path), "Displacement")
+            values, _ = spatial_values(read_mesh_cached(path), "Displacement", self.case_id)
             maximum = max(maximum, float(values.max()))
             if i % 10 == 0:
                 self.status.emit(self, f"Reading displacements   {i + 1}/{len(self.sources)}")
@@ -2011,7 +2023,7 @@ class FieldRangeWorker(QThread):
                 if CASE_DEFINITIONS[self.case_id].protocol_case_name:
                     _, values = self._field(index)
                 else:
-                    values, _ = spatial_values(read_mesh_cached(source), "Von Mises")
+                    values, _ = spatial_values(read_mesh_cached(source), "Von Mises", self.case_id)
                 values = np.asarray(values, dtype=np.float64)
                 values[np.isfinite(values) & (values > threshold)].tofile(temp)
                 if index % 10 == 0:
@@ -3137,7 +3149,7 @@ class MainWindow(QMainWindow):
             QComboBox QAbstractItemView {
                 color: #1d1d1f; background: white; selection-background-color: #0066cc; selection-color: white;
             }
-            QPlainTextEdit#LogPanel {font-size: 12px; padding: 4px; background: #f8f8fa;}
+            QPlainTextEdit#LogPanel {padding: 4px; background: #f8f8fa;}
             QListWidget {background: white; border: 1px solid #d2d2d7; border-radius: 6px; padding: 3px;}
             QListWidget::item {border-radius: 4px; padding: 0 8px; color: #28282b;}
             QListWidget::item:selected {background: #dcebfc; color: #0057ae;}
@@ -4669,7 +4681,7 @@ class MainWindow(QMainWindow):
         elif field == "Von Mises" and self._current_case_def().protocol_case_name:
             params = state["saved_params"]
             material = (float(params.get("E", 210000)), float(params.get("nu", .3)))
-        key = (version, field, palette, limit, 1800, stress_unit, material)
+        key = (version, field, palette, limit, 1800, stress_unit, material, self.current_case)
         group = (self.current_case, state["run_id"], state["study_key"], field)
         if viewer.spatial_key == (key, group) and (viewer.has_image() or viewer._loading):
             return
