@@ -52,6 +52,7 @@ hfc <= hf <= h || error("Expected hfc ≤ hf ≤ h")
 # Elastic constants and AT1 fracture parameters in the kN–mm system.
 const E_mat = get_float(GUI_PARAMS, "E_mat", 20.8)
 const ν_mat = get_float(GUI_PARAMS, "nu_mat", 0.3)
+# Table 7 has a unit typo: 5e-4 kN/mm = 0.5 N/mm in the GPa–mm system.
 const Gc = get_float(GUI_PARAMS, "Gc", 5e-4)
 const ls = get_float(GUI_PARAMS, "ls", 0.06)
 
@@ -312,7 +313,7 @@ function run_case(model, case_label::String, R_ratio::Float64, output_dir::Strin
         return u, conjugate_force(u,stress,U_MAX,dΩ)
     end
     # The historical frac_energy column records crack surface per unit thickness (mm).
-    crack_surface(s) = sum(∫((3/8)*((1-s)/ls + ls*(∇(s) ⋅ ∇(s)))) * dΩ)
+    crack_density(s) = (3/8)*((1-s)/ls + ls*(∇(s) ⋅ ∇(s)))
 
     graph = crack_graph(Ω,V_s)
     root = notch_node(graph,L/2,CH)
@@ -325,14 +326,17 @@ function run_case(model, case_label::String, R_ratio::Float64, output_dir::Strin
     probe_cell = round(Int,evaluate(cell_ids,VectorValue(L/2,2CH)))
     tip = (L/2,CH)
     open(joinpath(output_dir,"history.csv"),"w") do io
-        println(io,"step,time,cycle,u_app,load,x_tip,y_tip,delta_a,alpha_bar,f_degrad,frac_energy")
-        println(io,join((0,0,0,0,0,L/2,CH,0,0,1,0),','))
+        println(io,"step,time,cycle,u_app,load,x_tip,y_tip,delta_a,alpha_bar,f_degrad,frac_energy,crack_surface_mm,fracture_dissipation_kN_mm_per_mm")
+        println(io,join((0,0,0,0,0,L/2,CH,0,0,1,0,0,0),','))
         peak, peak_force = peak_response(sh)
-        surface = crack_surface(sh)
+        surface = 0.0
+        dissipation = 0.0
         fresh_peak = true
         accumulated = quadrature_samples(history.accumulated, history.points)
         peak_drive = quadrature_samples(history.peak, history.points)
         for cycle in 1:N_CYCLES
+            # Keep the actual peak before the end-of-cycle damage update.
+            peak_u, peak_s = peak, sh
             fresh_peak && update_elastic_peak!(history,sh,peak)
             # Reconstruct every CSV probe sample at the running maximum
             # load. No intermediate displacement field is needed for it.
@@ -348,7 +352,12 @@ function run_case(model, case_label::String, R_ratio::Float64, output_dir::Strin
                     sh, fresh_peak, _ = finish_elastic_cycle!(history,sh,R_ratio,fresh_peak,project,solve_at1)
                     αprobe = max(0.0, mean(accumulated[probe_cell]))
                     if fresh_peak
-                        surface = crack_surface(sh)
+                        # Integrate Gc f Δγ at fixed cycle-end toughness. Earlier
+                        # crack increments retain their original energy cost.
+                        density = crack_density(sh)
+                        surface = sum(∫(density) * dΩ)
+                        factor = project(history.factor)
+                        dissipation += Gc * sum(∫(factor * (density - crack_density(peak_s))) * dΩ)
                         peak, peak_force = peak_response(sh)
                         damage = 1 .- get_free_dof_values(sh)
                         tip,_ = connected_front(graph,damage,root,1-DAMAGE_TOL;axis=2)
@@ -361,7 +370,7 @@ function run_case(model, case_label::String, R_ratio::Float64, output_dir::Strin
                 push!(loads,load)
                 push!(displacements,v)
                 println(io,join((step,T_TOTAL*count/N_CYCLES,count,v,load,tip[1],tip[2],
-                                 tip[2]-CH,αprobe,fprobe,surface),','))
+                                 tip[2]-CH,αprobe,fprobe,surface,surface,dissipation),','))
                 if i == N_STEPS_PER_CYCLE
                     if cycle % SAVE_CYCLE_INTERVAL == 0 || cycle in (1,120,280,400,N_CYCLES)
                         uh = scaled_displacement(peak,V_u,v)
@@ -369,6 +378,9 @@ function run_case(model, case_label::String, R_ratio::Float64, output_dir::Strin
                         f_out = CellField([mean(v) for v in quadrature_samples(history.factor,history.points)],Ω)
                         writevtk(Ω,joinpath(output_dir,@sprintf("cycle_%04d",cycle)),
                             cellfields=["u"=>uh,"uh"=>uh,"s"=>sh,"d"=>1.0-sh,
+                                        "u_peak"=>peak_u, "d_peak"=>1.0-peak_s,
+                                        "epsi_peak"=>symmetric_gradient(peak_u),
+                                        "sigmaeq_peak"=>sigmaeq ∘ symmetric_gradient(peak_u),
                                         "epsi"=>symmetric_gradient(uh), "sigmaeq"=>sigmaeq ∘ symmetric_gradient(uh),
                                         "falpha"=>f_out,"Fdeg"=>f_out,"alpha_bar"=>total,"alphabar"=>total])
                     end

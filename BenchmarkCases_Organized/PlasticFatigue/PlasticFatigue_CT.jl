@@ -97,7 +97,9 @@ const CYCLE_JUMP = get_int(GUI_PARAMS, "CYCLE_JUMP", 100)
 const N_TOTAL = get_int(GUI_PARAMS, "N_CYCLES_TOTAL", 60_000)
 const η_stab = 1e-10
 
-# F_MAX_3D is the resultant on one pin. Divide by thickness for the 2D weak form.
+# Section 4.4.1 prescribes 25 kN per pin. The half-perimeter denominator in
+# the original script was a typo: traction acts on the entire meshed pin.
+# Divide by thickness here and by each measured perimeter in run_simulation.
 const F_MAX_3D = get_float(GUI_PARAMS, "F_MAX_3D", 25_000.0)
 const F_MAX = F_MAX_3D / THICKNESS
 const R_LOAD = get_float(GUI_PARAMS, "R_LOAD", 0.1)

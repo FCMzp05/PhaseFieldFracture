@@ -70,7 +70,7 @@
       "lc": 0.03,
       "Gc": 20.9,
       "N_STEPS": 400,
-      "h_fine": 0.07,
+      "h_fine": 0.01,
       "h_coarse": 0.45
     },
     "sent_elasto_plastic_fatigue": {

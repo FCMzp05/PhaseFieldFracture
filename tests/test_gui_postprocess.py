@@ -286,6 +286,22 @@ class GuiPostprocessTests(unittest.TestCase):
                         self.assertEqual(key[3], 1.)
             w._spatial_queue.clear()
 
+    def test_tpb_peak_fields_and_legacy_unloaded_frames(self):
+        mesh = meshio.Mesh(
+            np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]),
+            [("triangle", np.array([[0, 1, 2]]))],
+            point_data={"uh": np.zeros((3, 2)), "d": np.ones(3)},
+            cell_data={"sigmaeq": [np.zeros(1)]},
+        )
+        for field in ("Displacement", "Von Mises"):
+            self.assertIsNone(gui_main.peak_field(mesh, field))
+            self.assertFalse(gui_main.spatial_values(mesh, field)[0].any())
+        mesh.point_data.update(u_peak=np.tile([.003, .004], (3, 1)), d_peak=np.zeros(3))
+        mesh.cell_data["sigmaeq_peak"] = [np.array([.25])]
+        np.testing.assert_allclose(gui_main.spatial_values(mesh, "Displacement")[0], .005)
+        np.testing.assert_allclose(gui_main.spatial_values(mesh, "Von Mises")[0], .25)
+        np.testing.assert_allclose(gui_main.spatial_values(mesh, "Damage")[0], 1.)
+
     def test_numeric_damage_matches_the_study_and_preserves_raster_only_frames(self):
         case = "double_notched_monotonic"
         self._write_postprocess_manifest(case)

@@ -121,7 +121,8 @@ const STOP_AFTER_STEPS = 6
 const max_stagger = 1000
 const stagger_tol = 1e-3
 
-const h_fine = get_float(GUI_PARAMS, "h_fine", 0.07)
+# Resolve the phase-field length with three elements along the diagonal.
+const h_fine = get_float(GUI_PARAMS, "h_fine", lc / 3)
 const h_coarse = get_float(GUI_PARAMS, "h_coarse", 0.45)
 
 const OUTPUT_DIR = runtime_output_dir(GUI_RUNTIME, "results_PlasticFracture_DoubleNotched")

@@ -872,11 +872,16 @@ class SpecimenGeometry:
                    for x, y in self.features)
 
 
+def peak_field(mesh, field):
+    key = {"Displacement": "u_peak", "Von Mises": "sigmaeq_peak"}.get(field)
+    return key if key and (key in mesh.point_data or key in mesh.cell_data) else None
+
+
 def spatial_values(mesh, field):
     """Read native node or cell values in the file's order, without interpolation."""
     import numpy as np
 
-    key = {"Damage": "d", "Displacement": "uh", "Von Mises": "sigmaeq"}[field]
+    key = peak_field(mesh, field) or {"Damage": "d", "Displacement": "uh", "Von Mises": "sigmaeq"}[field]
     if key == "uh" and key not in mesh.point_data and key not in mesh.cell_data:
         key = "u"
     if key in mesh.point_data:
@@ -945,7 +950,8 @@ class SpatialReader(QThread):
             raise ValueError("Invalid spatial bounds")
         self.bounds = tuple(map(float, (x, y, w, h)))
         self.counts = (len(lo), len(cells))
-        self.has_stress = "sigmaeq" in mesh.point_data or "sigmaeq" in mesh.cell_data
+        self.at_peak = bool(peak_field(mesh, field))
+        self.has_stress = bool(peak_field(mesh, "Von Mises")) or "sigmaeq" in mesh.point_data or "sigmaeq" in mesh.cell_data
         self.data_range = None
         self.matched = self.geometry is not None and self.geometry.matches(self.bounds, lo)
         width, height = max(1, round(resolution*w/max(w, h))), max(1, round(resolution*h/max(w, h)))
@@ -1021,8 +1027,9 @@ class SpatialDrawing:
         self.legend = None
         self.filtered = None
         self.provisional = False
+        self.at_peak = False
         if layer:
-            self.pixmap, self.bounds, self.outline, self.legend, matched, self.counts, self.has_stress, self.data_range = layer
+            self.pixmap, self.bounds, self.outline, self.legend, matched, self.counts, self.has_stress, self.data_range, self.at_peak = layer
             if not matched:
                 self.geometry = None
         else:
@@ -4721,7 +4728,7 @@ class MainWindow(QMainWindow):
             pixmap = QPixmap.fromImage(worker.image)
             self._image_caches[0].put(key, pixmap)
             self._layer_meta[key] = (worker.bounds, worker.outline, worker.legend, worker.matched,
-                                     worker.counts, worker.has_stress, worker.data_range)
+                                     worker.counts, worker.has_stress, worker.data_range, worker.at_peak)
             while len(self._layer_meta) > 12:
                 self._layer_meta.popitem(last=False)
             if current and viewer.isVisible():
@@ -5241,7 +5248,9 @@ class MainWindow(QMainWindow):
         spatial = bool(drawing and path and self.postprocess_stack.currentWidget() is self.postprocess_label)
         self.spatial_facts.setVisible(spatial)
         if spatial:
-            meta = ""
+            meta = "Peak load" if drawing.at_peak else ""
+            if self.current_case == "tpb_fatigue" and drawing.data_range and not drawing.at_peak:
+                meta = "End of cycle"
             _, _, width, height = drawing.bounds
             nodes, cells = drawing.counts
             values = {"Size": f"{width:g} × {height:g} mm", "Nodes": f"{nodes:,}", "Elements": f"{cells:,}"}

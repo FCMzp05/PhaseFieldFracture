@@ -71,6 +71,7 @@ const OFFSET_CASES = load_offset_cases()
 # Elastic constants and AT1 fracture parameters in the kN–mm system.
 const E_mat = get_float(GUI_PARAMS, "E_mat", 20.8)
 const ν_mat = get_float(GUI_PARAMS, "nu_mat", 0.30)
+# Table 7 has a unit typo: 5e-4 kN/mm = 0.5 N/mm in the GPa–mm system.
 const Gc = get_float(GUI_PARAMS, "Gc", 5e-4)
 const ls = get_float(GUI_PARAMS, "ls", 0.10)
 const l0 = ls

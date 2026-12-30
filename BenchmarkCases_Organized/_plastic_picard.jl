@@ -16,7 +16,8 @@ function picard_system(damage, buffers)
     (; V, C, Ω, dΩ, assembler, points, d, load_basis) = buffers
     weight = (x -> (1 - x)^2 + η_stab) ∘ damage
     stiffness(u, v) = ∫(weight * (C ⊙ ε(u)) ⊙ ε(v)) * dΩ
-    factors = lu(assemble_matrix(stiffness, assembler, V, V))
+    K = assemble_matrix(stiffness, assembler, V, V)
+    factors = lu(K)
 
     # Plastic eigenstress is constant per cell. Integrate the weighted
     # test strains once at the original quadrature points for this damage.
@@ -30,7 +31,7 @@ function picard_system(damage, buffers)
         copyto!(load_basis[i], getindex!(basis_cache, weighted, i))
         d[i] = clamp(getindex!(cache, values, i)[1], 0.0, 1.0)
     end
-    (; buffers..., stiffness, factors)
+    (; buffers..., stiffness, K, factors)
 end
 
 @inline function plastic_eigenstress(C, λ, state)
@@ -73,6 +74,7 @@ end
 function picard_substep!(update!, system, U, load, uh, tol, failure; scale=1.0)
     (; factors, points, d, strain, change, work, start) = system
     restore_states!(start, work)
+    du = dp = balance = Inf
     for picard in 1:1000
         rhs = plastic_rhs!(system)
         rhs .+= scale .* load
@@ -83,19 +85,33 @@ function picard_substep!(update!, system, U, load, uh, tol, failure; scale=1.0)
 
         strains = evaluate(ε(uh), points)
         cache = array_cache(strains)
-        unchanged = true
+        dp = 0.0
         for i in eachindex(work)
             old_εp, old_εp33 = work[i].εp, work[i].εp33
             strain[i] = getindex!(cache, strains, i)[1]
             copy_plastic_state!(work[i], start[i])
             update!(strain[i], work[i], d[i])
-            unchanged &= work[i].εp == old_εp && work[i].εp33 == old_εp33
+            δ = work[i].εp - old_εp
+            δ33 = work[i].εp33 - old_εp33
+            # The tensor contraction counts both shear entries. Scale locally
+            # so that a small plastic zone cannot disappear in a global norm.
+            dp = max(dp, sqrt((δ ⊙ δ) + δ33^2) / max(work[i].εp_eq, 1e-6))
         end
-        relative = norm(change) / (norm(u) + 1e-10)
-        relative < tol && return uh
-        # With identical eigenstrains the next solve has the same RHS and
-        # the same substep-start state. Its displacement change would be zero.
-        unchanged && isfinite(relative) && picard < 1000 && return uh
+        du = norm(change) / (norm(u) + 1e-10)
+        isfinite(du) && isfinite(dp) || error("$failure: non-finite Picard update")
+        # Identical eigenstrains imply zero displacement change on the next solve.
+        if (du < tol || iszero(dp)) && dp < tol
+            # Check free-DOF equilibrium after the return map, including the
+            # prescribed-displacement lift or the applied pin tractions.
+            updated = plastic_rhs!(system)
+            updated .+= scale .* load
+            mul!(change, system.K, u)
+            reference = max(norm(updated), norm(change), 1e-10)
+            change .-= updated
+            balance = norm(change) / reference
+            isfinite(balance) || error("$failure: non-finite equilibrium residual")
+            balance < tol && return uh
+        end
     end
-    error(failure)
+    error("$failure (displacement=$du, plastic strain=$dp, last equilibrium residual=$balance)")
 end

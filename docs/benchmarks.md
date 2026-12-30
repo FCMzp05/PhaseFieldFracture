@@ -82,7 +82,7 @@ The directory `results_ElasticFracture_SENS_Shear/` contains `mesh_SENS.msh`, `F
 julia --project=. BenchmarkCases_Organized/PlasticFracture/PlasticFracture_DoubleNotched.jl
 ```
 
-The 10 × 10 mm plate has notch radii of 2.5 mm and 2.0 mm. Over at most 400 steps, the top edge moves 0.40 mm vertically. The left edge moves 0.40 mm or 0.28 mm horizontally.
+The 10 × 10 mm plate has notch radii of 2.5 mm and 2.0 mm. The default fine mesh size is 0.01 mm for a 0.03 mm phase-field length. Over at most 400 steps, the top edge moves 0.40 mm vertically. The left edge moves 0.40 mm or 0.28 mm horizontally.
 
 In `results_PlasticFracture_DoubleNotched/`, `paper/` and `load_bias/` correspond to displacement ratios of 1.00 and 0.70. Each folder contains `force_displacement.csv`, while `scan_summary.csv` compares both studies.
 
@@ -117,6 +117,10 @@ julia --project=. BenchmarkCases_Organized/ElasticFatigue/ElasticFatigue_TPB_AT1
 The 8 × 2 mm notched beam undergoes cyclic bending at a load ratio of zero. Each cycle reaches a peak displacement of 0.0125 mm. The default loading history spans 400 cycles with 10 steps per cycle.
 
 The directory `results_ElasticFatigue_TPB_AT1/` contains the mesh and two response plots. The folder `AT1/` contains `history.csv`, `cycle_*.vtu` and `damage_final.png`. The history records the load, displacement, crack tip, crack extension and fatigue variables.
+
+The workbench shows displacement and equivalent stress at peak load when the VTU contains `u_peak` and `sigmaeq_peak`. The matching strain and damage fields are `epsi_peak` and `d_peak`. The original fields `u`, `uh`, `epsi`, `sigmaeq` and `d` describe the end of the cycle. At zero load ratio the elastic specimen unloads to zero stress.
+
+In `history.csv`, `crack_surface_mm` and its legacy alias `frac_energy` give the integrated AT1 crack density in mm. The column `fracture_dissipation_kN_mm_per_mm` accumulates the change in crack density weighted by the local fracture energy at each damage update, per unit thickness.
 
 ### Offset notches
 
